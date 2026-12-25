@@ -168,7 +168,7 @@ function TotpStep() {
   return (
     <AuthCard title="二要素認証">
       <CodeForm path="/auth/totp" submit="確認">
-        <p className="text-sm">認証アプリに表示されているコードを、5分以内に入力してください。</p>
+        <p className="text-sm">認証アプリに表示されているコードを入力してください。</p>
       </CodeForm>
       <p className="mt-6 text-xs text-muted-foreground">
         端末を紛失した、機種を変更したなどでコードが分からない場合は、管理者に連絡してください。
