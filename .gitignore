@@ -27,3 +27,7 @@ e2e/.auth/
 # ハーネスのセッションログは別に提出する
 *.jsonl
 session-logs/
+
+# E2Eテストの出力
+e2e/screenshots/
+test-results-state/

@@ -1,0 +1,18 @@
+# テスト専用の環境。本体とは別のデータを使い、ホストのポートを使わない
+name: hospital-chat-e2e
+
+services:
+  nginx:
+    ports: !reset []
+  playwright:
+    build: { context: ., dockerfile: e2e/Dockerfile }
+    networks: [web]
+    environment:
+      BASE_URL: http://nginx:8080
+      FIRST_ADMIN_PASSWORD: ${FIRST_ADMIN_PASSWORD:-}
+    volumes:
+      - ./e2e/playwright-report:/e2e/playwright-report
+      - ./e2e/screenshots:/e2e/screenshots
+    depends_on:
+      nginx: { condition: service_healthy }
+      clamav: { condition: service_healthy }

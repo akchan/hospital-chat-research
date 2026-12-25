@@ -1,0 +1,185 @@
+import { expect, test } from "@playwright/test";
+import {
+  approve,
+  createChannel,
+  enroll,
+  fillLogin,
+  issueTokens,
+  loadAccount,
+  login,
+  newAccount,
+  newPage,
+  register,
+  send,
+  statePath,
+  watch,
+} from "./helpers.js";
+
+test.describe("一般ユーザ", () => {
+  test.use({ storageState: statePath("alice") });
+
+  test("投稿者本人が削除すると、相手の画面からも本文とファイルがなくなる", async ({
+    page,
+    browser,
+  }) => {
+    const problems = watch(page);
+    await createChannel(page, "削除の確認", [loadAccount("bob").name]);
+    const other = await (await browser.newContext({ storageState: statePath("bob") })).newPage();
+    await other.goto(page.url());
+    await page
+      .getByLabel("添付ファイル", { exact: true })
+      .setInputFiles({ name: "memo.txt", mimeType: "text/plain", buffer: Buffer.from("memo") });
+    await expect(page.getByRole("button", { name: "memo.txtを取り消す" })).toBeVisible();
+    await send(page, "間違えた投稿");
+    await expect(other.getByText("間違えた投稿")).toBeVisible();
+    const href = await other
+      .getByRole("link", { name: "memo.txtをダウンロード" })
+      .getAttribute("href");
+    await expect(other.getByRole("article").getByRole("button", { name: "削除" })).toHaveCount(0);
+
+    await page.getByRole("button", { name: "削除" }).click();
+    await page.getByRole("button", { name: "削除する" }).click();
+    await expect(other.getByText("このメッセージは削除されました")).toBeVisible();
+    await expect(other.getByText("間違えた投稿")).toHaveCount(0);
+    expect((await other.request.get(href ?? "")).status()).toBe(404);
+    expect(problems).toEqual([]);
+  });
+
+  test("ウイルスを含むファイルは受け付けない", async ({ page }) => {
+    await createChannel(page, "検査の確認", [loadAccount("bob").name]);
+    // 検査用の無害な文字列（EICAR）。このファイル自体が検出されないよう、分けて書く
+    const eicar = ["X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"];
+    await page.getByLabel("添付ファイル", { exact: true }).setInputFiles({
+      name: "eicar.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from(eicar.join("")),
+    });
+    await expect(page.getByRole("alert")).toContainText("ウイルスが検出されたため");
+    await expect(page.getByRole("list", { name: "添付するファイル" })).toHaveCount(0);
+  });
+
+  test("実行できるファイルは、確認してからダウンロードする", async ({ page }) => {
+    await createChannel(page, "警告の確認", [loadAccount("bob").name]);
+    await page.getByLabel("添付ファイル", { exact: true }).setInputFiles({
+      name: "写真.png.bat",
+      mimeType: "image/png",
+      buffer: Buffer.from("echo hello"),
+    });
+    await expect(page.getByRole("button", { name: "写真.png.batを取り消す" })).toBeVisible();
+    await send(page, "バッチファイル");
+    await page.getByRole("link", { name: "写真.png.batをダウンロード" }).click();
+    await expect(page.getByRole("dialog")).toContainText("プログラムが動く可能性があります");
+    const waiting = page.waitForEvent("download");
+    await page.getByRole("button", { name: "ダウンロードする" }).click();
+    expect((await waiting).suggestedFilename()).toBe("写真.png.bat");
+  });
+
+  test("一般ユーザは管理画面を開けない", async ({ page }) => {
+    await page.goto("/admin/users");
+    await expect(page.getByRole("heading", { name: "チャンネル", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "管理" })).toHaveCount(0);
+    expect((await page.request.get("/api/admin/users")).status()).toBe(403);
+  });
+
+  test("スマートフォンの幅でも操作できる", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 700 });
+    await createChannel(page, "スマホの確認", [loadAccount("bob").name]);
+    await send(page, "スマートフォンから投稿");
+    await page.screenshot({ path: "screenshots/06-mobile.png" });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+    await page.getByRole("link", { name: "一覧に戻る" }).click();
+    await expect(page.getByRole("button", { name: "新規作成" })).toBeVisible();
+  });
+});
+
+test("管理者による認証の復旧と監査ログ", async ({ browser }) => {
+  const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
+  const page = await newPage(browser);
+  const problems = [watch(admin), watch(page)];
+  const dan = newAccount("d0004", "伊達 四");
+
+  const tokens = await issueTokens(admin, 1);
+  await register(page, tokens[0] ?? "", dan, "事務部");
+  await approve(admin, [dan]);
+  await fillLogin(page, dan.loginId, dan.password);
+  await enroll(page, dan);
+
+  const manage = async () => {
+    await admin.goto("/admin/users");
+    await admin.getByRole("button", { name: `${dan.name}（${dan.loginId}）を管理` }).click();
+  };
+
+  await test.step("全端末からログアウトすると、別の端末も使えなくなる", async () => {
+    const another = await newPage(browser);
+    await login(another, dan);
+    await another.goto("/account");
+    await another.getByRole("button", { name: "すべての端末からログアウト" }).click();
+    await another.getByRole("button", { name: "ログアウトする" }).click();
+    await expect(another).toHaveURL(/\/login$/);
+    await expect(page).toHaveURL(/\/login$/);
+    await login(page, dan);
+  });
+
+  await test.step("パスワードのリセットには、本人確認の方法の入力が必要", async () => {
+    await manage();
+    await admin.getByRole("button", { name: "パスワードをリセット" }).click();
+    await expect(admin.getByRole("dialog")).toContainText("適切に本人確認を行いましたか？");
+    const submit = admin.getByRole("button", { name: "パスワードをリセット" });
+    await expect(submit).toBeDisabled();
+    await admin.getByLabel("確認方法").fill("職員証を対面で確認");
+    await submit.click();
+    const temporary = await admin.getByLabel("仮パスワード").innerText();
+    await expect(page).toHaveURL(/\/login$/);
+
+    const old = dan.password;
+    dan.password = temporary;
+    await fillLogin(page, dan.loginId, old);
+    await expect(page.getByRole("alert")).toBeVisible();
+    await fillLogin(page, dan.loginId, temporary);
+    // リセット後も、二要素認証は省略できない
+    await expect(page.getByRole("heading", { name: "二要素認証" })).toBeVisible();
+  });
+
+  await test.step("二要素認証を解除すると、登録し直しになる", async () => {
+    await manage();
+    await admin.getByRole("button", { name: "二要素認証を解除" }).click();
+    await admin.getByLabel("確認方法").fill("職員証を対面で確認");
+    await admin.getByRole("button", { name: "二要素認証を解除" }).click();
+    await expect(admin.getByText("二要素認証を解除しました")).toBeVisible();
+    await fillLogin(page, dan.loginId, dan.password);
+    await expect(page.getByRole("heading", { name: "パスワードを変更してください" })).toBeVisible();
+  });
+
+  await test.step("監査ログで、要確認の操作だけを表示できる", async () => {
+    await admin.goto("/admin/audit");
+    await admin.getByLabel("要確認だけ").check();
+    const row = admin.getByRole("row").filter({ hasText: "パスワードをリセット" }).first();
+    await expect(row).toContainText("職員証を対面で確認");
+    await admin.screenshot({ path: "screenshots/07-audit.png" });
+    const waiting = admin.waitForEvent("download");
+    await admin.getByRole("link", { name: "CSVで保存" }).click();
+    expect((await waiting).suggestedFilename()).toBe("audit.csv");
+  });
+  expect(problems.flat()).toEqual([]);
+});
+
+test("別のサイトからの操作と、接続元の偽装を受け付けない", async ({ browser }) => {
+  const context = await browser.newContext({ storageState: statePath("admin") });
+  const forged = await context.request.post("/api/admin/token-batches", {
+    data: { count: 1 },
+    headers: { Origin: "http://evil.example" },
+  });
+  expect(forged.status()).toBe(403);
+  const plain = await browser.newContext();
+  const base = new URL(test.info().project.use.baseURL ?? "");
+  await plain.request.post("/api/auth/login", {
+    data: { login_id: "nobody", password: "x" },
+    headers: { Origin: base.origin, "X-Real-IP": "203.0.113.9", "X-Forwarded-For": "203.0.113.9" },
+  });
+  const audit = await context.request.get("/api/admin/audit?action=login.failed");
+  expect(await audit.text()).not.toContain("203.0.113.9");
+  expect((await plain.request.get("/_files/anything")).status()).toBe(404);
+});
