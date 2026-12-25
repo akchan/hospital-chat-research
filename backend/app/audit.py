@@ -22,6 +22,7 @@ ATTENTION = {
     "password.reset",
     "totp.reset",
     "admin.recovered",
+    "users.seeded",
     "backup.restored",
     "file.bulk_download",
     "file.virus_found",

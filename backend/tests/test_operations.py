@@ -7,11 +7,11 @@ from dataclasses import replace
 import pytest
 from conftest import MEMBER, FakeClock, FakeScanner, World
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import backup, cli, testdata
 from app.main import create_app
-from app.models import AuditLog, LoginSession, Message, StoredFile, TokenBatch, User
+from app.models import AuditLog, Channel, LoginSession, Message, StoredFile, TokenBatch, User
 
 IMPOSTOR = "test9999"
 
@@ -91,6 +91,18 @@ def test_recover_admin(world: World, capsys: pytest.CaptureFixture[str]) -> None
     assert "admin.recovered" in world.actions()
 
 
+def test_recovered_admin_takes_over_channels(world: World) -> None:
+    admin = world.admin()
+    member, second = world.member(admin, MEMBER), world.member(admin, "n0002")
+    admin.post(f"/api/admin/users/{second.user_id}/admin", json={"is_admin": True})
+    channel = world.channel(second, member)
+    for user in [second, member]:
+        admin.post(f"/api/admin/users/{user.user_id}/suspend")
+    cli.recover_admin(world.ctx, "n0002")
+    with world.ctx.db.read() as db:
+        assert db.get_one(Channel, channel).owner_id == second.user_id
+
+
 def test_recover_refuses_members(world: World) -> None:
     world.member(world.admin(), MEMBER)
     with pytest.raises(SystemExit):
@@ -101,7 +113,7 @@ def test_seed_and_test_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     admin = world.admin()
     capsys.readouterr()
     cli.seed(world.ctx, 12)
-    found = re.search(r"パスワード: (\S+)", capsys.readouterr().out)
+    found = re.search(r"パスワード +: (\S+)", capsys.readouterr().out)
     assert found is not None
     # 使用済みのコードを避けるため、待たずに2回続けてログインできる
     for _ in range(2):
@@ -120,8 +132,14 @@ def test_seed_and_test_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     world.clock.advance(seconds=1)
     cli.test_code(world.ctx, None)
     codes = capsys.readouterr().out.splitlines()
-    assert len(codes) == 12
-    assert all(re.match(r"test\d{4}  \d{6}  ", line) for line in codes)
+    assert len(codes) == 13
+    assert all(re.match(r"test(\d{4}|admin)  \d{6}  ", line) for line in codes)
+    tester = world.browser()
+    assert world.login(tester, "testadmin", found.group(1)) == "totp"
+    code = codes[-1].split()[1]
+    assert tester.post("/api/auth/totp", json={"code": code}).json() == {"step": "ready"}
+    assert tester.get("/api/admin/users").status_code == 200
+    assert "users.seeded" in world.actions()
     with pytest.raises(SystemExit):
         cli.seed(world.ctx, 12)
 
@@ -149,13 +167,25 @@ def test_users_are_created_on_startup_only_when_configured(
         assert output.count("テスト用のユーザを作成しました") == expected
         with app.state.context.db.read() as db:
             ids = list(db.scalars(select(User.login_id).order_by(User.login_id)))
-        assert ids == ["admin", "test0001", "test0002", "test0003"]
+        assert ids == ["admin", "test0001", "test0002", "test0003", "testadmin"]
 
 
 def test_users_do_not_replace_existing_ones(world: World) -> None:
     world.member(world.admin(), "test0002")
     assert testdata.create_users(world.ctx, 3) is None
     assert testdata.find_users(world.ctx, None) == []
+
+
+def test_missing_test_admin_is_added(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    cli.seed(world.ctx, 3)
+    with world.ctx.db.write() as db:
+        db.execute(delete(User).where(User.login_id == "testadmin"))
+    created = testdata.create_users(world.ctx, 3)
+    assert created is not None
+    assert created.login_ids == ["testadmin"]
+    testdata.announce(created)
+    assert "一般ユーザのID : （作成済み）" in capsys.readouterr().out
+    assert testdata.create_users(world.ctx, 3) is None
 
 
 def test_no_code_or_user_exists_by_default(world: World) -> None:

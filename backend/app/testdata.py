@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 import pyotp
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, select
 from sqlalchemy.orm import Session
 
 from app import audit, security
@@ -15,32 +15,37 @@ from app.context import Context
 from app.models import Channel, Message, User
 
 DEPARTMENT = "テスト部門"
-NOT_CREATED = "テスト用のユーザは作成済みか、test0001などの職員番号がすでに使われています"
+ADMIN_ID = "testadmin"
+NOT_CREATED = (
+    "テスト用のユーザは作成済みか、testadminやtest0001などの職員番号がすでに使われています"
+)
 # 申請から登録されたユーザには、承認した管理者が必ず記録されている
 IS_TEST_USER = and_(
     User.department.startswith(DEPARTMENT),
     User.status.in_(["approved", "suspended"]),
     User.decided_by.is_(None),
-    User.is_admin.is_(False),
+    User.login_id.startswith("test"),
 )
 
 
 @dataclass(frozen=True)
 class Created:
-    first: str
-    last: str
+    login_ids: list[str]
     password: str
 
 
 def create_users(ctx: Context, count: int) -> Created | None:
-    """ユーザと、10人ずつのチャンネルを作る。
+    """管理者1人と、指定した人数の一般ユーザ、10人ずつのチャンネルを作る。
 
+    一般ユーザが作成済みなら、足りない管理者だけを作る。
     作成済みか、使う職員番号が登録されている場合は、何もせずNoneを返す。
     """
-    login_ids = [f"test{n:04}" for n in range(1, count + 1)]
+    login_ids = [ADMIN_ID]
     with ctx.db.read() as db:
-        taken = and_(User.login_id.in_(login_ids), User.status != "rejected")
-        if db.scalar(select(exists().where(or_(IS_TEST_USER, taken)))):
+        if not db.scalar(select(exists().where(IS_TEST_USER))):
+            login_ids += [f"test{n:04}" for n in range(1, count + 1)]
+        taken = User.login_id.in_(login_ids), User.status != "rejected"
+        if db.scalar(select(exists().where(*taken))):
             return None
     password = security.new_temp_password()
     password_hash = security.hash_password(password)
@@ -48,23 +53,27 @@ def create_users(ctx: Context, count: int) -> Created | None:
         users = [
             User(
                 login_id=login_id,
-                display_name=f"テスト 職員{n}",
+                display_name=f"テスト 職員{n}" if n else "テスト 管理者",
                 department=f"{DEPARTMENT}{n % 5 + 1}",
                 password_hash=password_hash,
                 status="approved",
+                is_admin=login_id == ADMIN_ID,
                 created_at=ctx.now(),
                 decided_at=ctx.now(),
             )
-            for n, login_id in enumerate(login_ids, start=1)
+            for n, login_id in enumerate(login_ids)
         ]
         db.add_all(users)
         db.flush()
         for user in users:
             user.totp_secret = ctx.box.encrypt(security.new_totp_secret(), f"totp:{user.id}")
-        for start in range(0, count, 10):
-            _create_channel(ctx, db, start // 10 + 1, users[start : start + 10])
-        audit.record(db, ctx.now(), "users.seeded", actor_id=None, ip=None, count=count)
-        return Created(login_ids[0], login_ids[-1], password)
+        members = users[1:]
+        for start in range(0, len(members), 10):
+            _create_channel(ctx, db, start // 10 + 1, members[start : start + 10])
+        audit.record(
+            db, ctx.now(), "users.seeded", actor_id=None, ip=None, count=len(users), admin=ADMIN_ID
+        )
+    return Created(login_ids, password)
 
 
 def _create_channel(ctx: Context, db: Session, number: int, members: list[User]) -> None:
@@ -90,12 +99,15 @@ def _create_channel(ctx: Context, db: Session, number: int, members: list[User])
 
 
 def announce(created: Created) -> None:
+    admin, *members = created.login_ids
+    shown = f"{members[0]} 〜 {members[-1]}" if members else "（作成済み）"
     print(
         "\n"
         "==================================================\n"
         " テスト用のユーザを作成しました\n"
-        f"   職員番号（ID）      : {created.first} 〜 {created.last}\n"
-        f"   全員共通のパスワード: {created.password}\n"
+        f"   管理者のID     : {admin}\n"
+        f"   一般ユーザのID : {shown}\n"
+        f"   パスワード     : {created.password}\n"
         " 二要素認証のコードは、次のコマンドで表示します\n"
         "   docker compose exec api python -m app.cli test-code\n"
         "==================================================\n",
