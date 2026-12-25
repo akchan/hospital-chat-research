@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
@@ -7,6 +7,14 @@ import "./index.css";
 import { ApiError } from "./lib/api";
 
 const client = new QueryClient({
+  queryCache: new QueryCache({
+    // 期限切れなどでログインが無効になったら、ログイン画面に移る
+    onError: (error, query) => {
+      if (error instanceof ApiError && error.status === 401 && query.queryKey[0] !== "me") {
+        void client.invalidateQueries({ queryKey: ["me"] });
+      }
+    },
+  }),
   defaultOptions: {
     queries: {
       // 権限がない、見つからないなどの応答は、繰り返しても変わらない

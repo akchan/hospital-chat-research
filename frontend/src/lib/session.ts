@@ -4,12 +4,17 @@ import { api, ApiError, type Me } from "./api";
 
 export const meQuery = queryOptions({
   queryKey: ["me"],
-  queryFn: async () => {
+  queryFn: async ({ client }) => {
+    const previous = client.getQueryData<Me | null>(["me"]);
     try {
-      return await api<Me>("GET", "/me");
+      const me = await api<Me>("GET", "/me");
+      // 別のタブで他の人がログインした場合に、前の人のデータを残さない
+      if (previous && previous.id !== me.id) window.location.replace("/");
+      return me;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) return null;
-      throw error;
+      if (!(error instanceof ApiError) || error.status !== 401) throw error;
+      if (previous) leaveApp();
+      return null;
     }
   },
   staleTime: 60_000,

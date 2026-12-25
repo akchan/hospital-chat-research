@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 from pathlib import Path
+from threading import BoundedSemaphore
 
 import pyotp
 from argon2 import PasswordHasher
@@ -25,17 +26,21 @@ PASSWORD_MAX = 128
 TOTP_PERIOD = 30
 
 _hasher = PasswordHasher()
+# 1回の計算に64MBを使うため、同時に計算する数を抑える
+_HASH_SLOTS = BoundedSemaphore(4)
 _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 
 
 def hash_password(password: str) -> str:
-    return _hasher.hash(password)
+    with _HASH_SLOTS:
+        return _hasher.hash(password)
 
 
 def verify_password(password_hash: str | None, password: str) -> bool:
     """対象がいない場合も同じ計算をして、応答時間からIDの有無を推測されないようにする。"""
     try:
-        matched = _hasher.verify(password_hash or _DUMMY_HASH, password)
+        with _HASH_SLOTS:
+            matched = _hasher.verify(password_hash or _DUMMY_HASH, password)
     except (VerificationError, InvalidHashError):
         return False
     return matched and password_hash is not None

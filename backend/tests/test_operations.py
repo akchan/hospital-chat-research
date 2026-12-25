@@ -34,7 +34,7 @@ def test_backup_and_restore(world: World) -> None:
         path.unlink()
     differences = backup.restore(settings, name, world.ctx.now())
     assert differences == [
-        "admin: 退出した1チャンネルに再び参加",
+        "admin: 1チャンネルで見られる範囲が広がる",
         "n0001: 状態 suspended → approved",
     ]
 
