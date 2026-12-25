@@ -44,6 +44,7 @@ def run_once(ctx: Context) -> None:
     ctx.login_throttle.cleanup(now)
     ctx.token_throttle.cleanup(now)
     ctx.downloads.cleanup(now)
+    ctx.partial_reads.cleanup(now)
 
 
 def remove_unreferenced(ctx: Context) -> None:

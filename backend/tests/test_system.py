@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+from dataclasses import replace
+from pathlib import Path
+from threading import Thread
+
+import pytest
+from argon2 import PasswordHasher
+from conftest import MEMBER, Browser, World
+
+from app import security
+from app.channels import notify
+from app.config import Settings
+from app.deps import find_session
+from app.hub import Hub
+from app.models import SyslogState
+from app.syslog import SyslogForwarder, format_message
+
+
+def test_production_hash_strength() -> None:
+    hasher = PasswordHasher()
+    assert hasher.memory_cost >= 64 * 1024
+    assert hasher.time_cost >= 3
+    assert hasher.type.name == "ID"
+
+
+def test_missing_key_stops_startup(tmp_path: Path) -> None:
+    path = tmp_path / "keys" / "totp.key"
+    key = security.load_key(path, allow_create=True)
+    assert security.load_key(path, allow_create=False) == key
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.unlink()
+    with pytest.raises(RuntimeError):
+        security.load_key(path, allow_create=False)
+
+
+def test_secret_cannot_be_moved_between_users() -> None:
+    box = security.SecretBox(b"k" * 32)
+    with pytest.raises(RuntimeError):
+        box.decrypt(box.encrypt("secret", "totp:1"), "totp:2")
+
+
+def test_hub_delivers_only_to_targets() -> None:
+    async def scenario() -> None:
+        hub = Hub()
+        first, second = hub.subscribe(1, 10), hub.subscribe(2, 20)
+        hub.publish([1], {"type": "channel", "channel_id": 5})
+        hub.publish_read(5, [1, 2])
+        hub.publish_read(5, [1])
+        hub.flush_reads()
+        hub.close(user_id=2)
+        await asyncio.sleep(0)
+        assert [first.queue.get_nowait() for _ in range(first.queue.qsize())] == [
+            {"type": "channel", "channel_id": 5},
+            {"type": "read", "channel_id": 5},
+        ]
+        assert [second.queue.get_nowait() for _ in range(second.queue.qsize())] == [
+            {"type": "read", "channel_id": 5},
+            None,
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_hub_overflow_requests_resync() -> None:
+    async def scenario() -> None:
+        hub = Hub()
+        subscriber = hub.subscribe(1, 1)
+        for n in range(201):
+            hub.publish([1], {"n": n})
+        await asyncio.sleep(0)
+        assert subscriber.queue.get_nowait() == {"type": "resync"}
+
+    asyncio.run(scenario())
+
+
+def test_session_lookup_is_the_same_for_events(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    token = member.cookies["session"]
+    with world.ctx.db.read() as db:
+        found = find_session(world.ctx, db, token)
+    assert found is not None
+    assert found[2] == "ready"
+    admin.post(f"/api/admin/users/{member.user_id}/suspend")
+    with world.ctx.db.read() as db:
+        assert find_session(world.ctx, db, token) is None
+    notify(world.ctx, [member.user_id], 1)
+
+
+def test_syslog_format() -> None:
+    item = {"at": "2026-12-25T03:00:00+00:00", "attention": True, "detail": {"n": "確認"}}
+    raw = format_message(item, "api").decode()
+    assert raw.startswith("<108>1 2026-12-25T03:00:00+00:00 api hospital-chat - audit - \ufeff{")
+    assert json.loads(raw.split("\ufeff")[1]) == item
+
+
+def test_syslog_resumes_after_disconnection(world: World, admin: Browser) -> None:
+    server = socket.create_server(("127.0.0.1", 0))
+    settings: Settings = replace(
+        world.ctx.settings,
+        syslog_host="127.0.0.1",
+        syslog_port=server.getsockname()[1],
+        syslog_protocol="tcp",
+    )
+    received: list[bytes] = []
+
+    def receive() -> None:
+        conn, _ = server.accept()
+        with conn:
+            while data := conn.recv(65536):
+                received.append(data)
+
+    thread = Thread(target=receive)
+    thread.start()
+    forwarder = SyslogForwarder(settings, world.ctx.db)
+    count = forwarder.forward_batch()
+    assert count == len(world.actions())
+    assert forwarder.forward_batch() == 0
+    forwarder.disconnect()
+    thread.join(5)
+    server.close()
+    text = b"".join(received).decode()
+    length, rest = text.split(" ", 1)
+    assert rest.encode()[: int(length)].endswith(b"}")
+
+    admin.get("/api/admin/audit")
+    with pytest.raises(OSError):
+        forwarder.forward_batch()
+    with world.ctx.db.read() as db:
+        assert db.get_one(SyslogState, 1).last_sent_id == count
