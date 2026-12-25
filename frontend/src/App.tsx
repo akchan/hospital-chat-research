@@ -27,7 +27,7 @@ export function App() {
     return (
       <Routes>
         <Route path="/register" element={<RegisterPage />} />
-        <Route path="/login" element={<LoginPage step={me.data?.step ?? "login"} />} />
+        <Route path="/login" element={<LoginPage me={me.data} />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
     );

@@ -5,7 +5,7 @@ import { api, errorMessage } from "@/lib/api";
 
 export const PASSWORD_HINT = "13文字以上で、英字と数字の両方を入れてください";
 
-export function PasswordForm({ onDone }: { onDone?: () => void }) {
+export function PasswordForm({ loginId, onDone }: { loginId: string; onDone?: () => void }) {
   const client = useQueryClient();
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -30,11 +30,14 @@ export function PasswordForm({ onDone }: { onDone?: () => void }) {
         change.mutate();
       }}
     >
+      {/* パスワードマネージャーが、どの職員番号のパスワードかを判別するために使う */}
+      <input type="text" name="username" autoComplete="username" value={loginId} readOnly hidden />
       <Field label="現在のパスワード">
         {(props) => (
           <Input
             {...props}
             type="password"
+            name="current-password"
             autoComplete="current-password"
             required
             value={current}
@@ -47,6 +50,7 @@ export function PasswordForm({ onDone }: { onDone?: () => void }) {
           <Input
             {...props}
             type="password"
+            name="new-password"
             autoComplete="new-password"
             required
             minLength={13}
@@ -61,6 +65,7 @@ export function PasswordForm({ onDone }: { onDone?: () => void }) {
           <Input
             {...props}
             type="password"
+            name="confirm-password"
             autoComplete="new-password"
             required
             value={again}

@@ -52,7 +52,7 @@ export async function uploadFile(channelId: number, file: File): Promise<Attachm
 export const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "エラーが起きました";
 
-export type Step = "login" | "pending" | "totp" | "change_password" | "enroll_totp" | "ready";
+export type Step = "pending" | "totp" | "change_password" | "enroll_totp" | "ready";
 
 export interface Me {
   step: Step;

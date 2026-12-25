@@ -49,6 +49,7 @@ export function RegisterPage() {
             <Input
               {...props}
               {...bind("token")}
+              name="token"
               autoComplete="off"
               autoCapitalize="characters"
               className="font-mono uppercase"
@@ -61,6 +62,7 @@ export function RegisterPage() {
             <Input
               {...props}
               {...bind("login_id")}
+              name="username"
               autoComplete="username"
               autoCapitalize="none"
               maxLength={32}
@@ -69,11 +71,17 @@ export function RegisterPage() {
         </Field>
         <Field label="氏名">
           {(props) => (
-            <Input {...props} {...bind("display_name")} autoComplete="name" maxLength={50} />
+            <Input
+              {...props}
+              {...bind("display_name")}
+              name="name"
+              autoComplete="name"
+              maxLength={50}
+            />
           )}
         </Field>
         <Field label="所属">
-          {(props) => <Input {...props} {...bind("department")} maxLength={50} />}
+          {(props) => <Input {...props} {...bind("department")} name="department" maxLength={50} />}
         </Field>
         <Field label="パスワード" hint={PASSWORD_HINT}>
           {(props) => (
@@ -81,6 +89,7 @@ export function RegisterPage() {
               {...props}
               {...bind("password")}
               type="password"
+              name="new-password"
               autoComplete="new-password"
               minLength={13}
               maxLength={128}
@@ -92,6 +101,7 @@ export function RegisterPage() {
             <Input
               {...props}
               type="password"
+              name="confirm-password"
               autoComplete="new-password"
               required
               value={again}

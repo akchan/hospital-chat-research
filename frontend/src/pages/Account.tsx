@@ -36,7 +36,7 @@ export function AccountPage({ me }: { me: Me }) {
           </p>
           <div className="grid gap-4">
             {changed && <Alert tone="primary">パスワードを変更しました</Alert>}
-            <PasswordForm onDone={() => setChanged(true)} />
+            <PasswordForm loginId={me.login_id} onDone={() => setChanged(true)} />
           </div>
         </Card>
         <Card>

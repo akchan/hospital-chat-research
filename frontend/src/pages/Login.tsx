@@ -3,12 +3,12 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { PasswordForm } from "@/components/PasswordForm";
 import { Alert, Button, buttonVariants, Field, Input } from "@/components/ui";
-import { api, ApiError, errorMessage, type Step } from "@/lib/api";
+import { api, ApiError, errorMessage, type Me } from "@/lib/api";
 import { leaveApp } from "@/lib/session";
 import { AuthCard } from "./AuthCard";
 
-export function LoginPage({ step }: { step: Step }) {
-  switch (step) {
+export function LoginPage({ me }: { me: Me | null }) {
+  switch (me?.step) {
     case "pending":
       return (
         <AuthCard title="承認待ちです">
@@ -27,7 +27,7 @@ export function LoginPage({ step }: { step: Step }) {
             仮パスワードでログインしています。続けるには、新しいパスワードを設定してください。
           </p>
           <div className="grid gap-4">
-            <PasswordForm />
+            <PasswordForm loginId={me.login_id} />
             <BackToLogin />
           </div>
         </AuthCard>
@@ -73,6 +73,7 @@ function PasswordStep() {
           {(props) => (
             <Input
               {...props}
+              name="username"
               autoComplete="username"
               autoCapitalize="none"
               required
@@ -87,6 +88,7 @@ function PasswordStep() {
             <Input
               {...props}
               type="password"
+              name="password"
               autoComplete="current-password"
               required
               value={password}
@@ -142,6 +144,7 @@ function CodeForm({
     >
       {children}
       <Field label="6桁のコード">
+            name="code"
         {(props) => (
           <Input
             {...props}
