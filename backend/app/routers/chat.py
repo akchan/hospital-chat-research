@@ -1,0 +1,481 @@
+"""チャンネル、メッセージ、リアクション、既読、SSE。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator
+from typing import Annotated, Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from app import audit, views
+from app.channels import (
+    REACTIONS,
+    add_members,
+    approved_users,
+    leave,
+    member_ids,
+    membership,
+    notify,
+    person,
+    post_event,
+    serialize,
+    visible_message,
+)
+from app.deps import COOKIE, Ctx, Ready, find_session
+from app.models import Channel, Membership, Message, Reaction, StoredFile, User
+from app.schemas import ChannelBody, InviteBody, MessageBody, ReadBody, RenameBody, clean_line
+from app.storage import remove_stored
+
+router = APIRouter(prefix="/api")
+
+PAGE = 50
+USER_PAGE = 20
+HEARTBEAT = 15
+
+
+def like_pattern(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def optional_name(value: str) -> str | None:
+    if not value.strip():
+        return None
+    try:
+        return clean_line(value)
+    except ValueError as error:
+        raise HTTPException(400, f"チャンネル名: {error}") from error
+
+
+@router.get("/users")
+def search_users(
+    ctx: Ctx,
+    auth: Ready,
+    q: Annotated[str, Query(max_length=50)] = "",
+    page: Annotated[int, Query(ge=1, le=1000)] = 1,
+    exclude_channel: int | None = None,
+) -> dict[str, Any]:
+    """招待する相手の検索。職員番号では検索できず、結果にも含めない。"""
+    query = select(User).where(User.status == "approved", User.id != auth.user_id)
+    for word in q.split():
+        pattern = like_pattern(word)
+        query = query.where(
+            or_(
+                User.display_name.like(pattern, escape="\\"),
+                User.department.like(pattern, escape="\\"),
+            )
+        )
+    with ctx.db.read() as db:
+        if exclude_channel is not None:
+            membership(db, exclude_channel, auth.user_id)
+            query = query.where(User.id.not_in(member_ids(db, exclude_channel)))
+        rows = list(
+            db.scalars(
+                query.order_by(User.department, User.display_name, User.id)
+                .offset((page - 1) * USER_PAGE)
+                .limit(USER_PAGE + 1)
+            )
+        )
+    return {"users": [person(user) for user in rows[:USER_PAGE]], "more": len(rows) > USER_PAGE}
+
+
+@router.get("/channels")
+def list_channels(ctx: Ctx, auth: Ready) -> list[dict[str, Any]]:
+    with ctx.db.read() as db:
+        rows = db.execute(
+            select(Channel, Membership)
+            .join(Membership, Membership.channel_id == Channel.id)
+            .where(Membership.user_id == auth.user_id, Membership.left_at.is_(None))
+        ).all()
+        channel_ids = [channel.id for channel, _ in rows]
+        # 未読は自分の投稿、削除済み、参加前のものを除いて数える
+        unread = {
+            channel_id: count
+            for channel_id, count in db.execute(
+                select(Message.channel_id, func.count())
+                .join(
+                    Membership,
+                    and_(
+                        Membership.channel_id == Message.channel_id,
+                        Membership.user_id == auth.user_id,
+                        Membership.left_at.is_(None),
+                    ),
+                )
+                .where(
+                    Message.id > Membership.last_read_id,
+                    Message.id >= Membership.visible_from,
+                    Message.kind == "user",
+                    Message.deleted_at.is_(None),
+                    Message.author_id != auth.user_id,
+                )
+                .group_by(Message.channel_id)
+            )
+        }
+        latest = {
+            channel_id: at
+            for channel_id, at in db.execute(
+                select(Message.channel_id, Message.created_at).where(
+                    Message.id.in_(
+                        select(func.max(Message.id))
+                        .where(Message.channel_id.in_(channel_ids))
+                        .group_by(Message.channel_id)
+                    )
+                )
+            )
+        }
+        names: dict[int, list[str]] = {}
+        counts: dict[int, int] = {}
+        for channel_id, user_id, name in db.execute(
+            select(Membership.channel_id, User.id, User.display_name)
+            .join(User, User.id == Membership.user_id)
+            .where(Membership.channel_id.in_(channel_ids), Membership.left_at.is_(None))
+            .order_by(Membership.id)
+        ):
+            counts[channel_id] = counts.get(channel_id, 0) + 1
+            shown = names.setdefault(channel_id, [])
+            if user_id != auth.user_id and len(shown) < 4:
+                shown.append(name)
+    result = [
+        {
+            "id": channel.id,
+            "name": channel.name,
+            "title": channel.name or _title(names.get(channel.id, []), counts[channel.id]),
+            "member_count": counts[channel.id],
+            "unread": unread.get(channel.id, 0),
+            "last_at": latest[channel.id].isoformat(),
+        }
+        for channel, _ in rows
+    ]
+    return sorted(result, key=lambda item: str(item["last_at"]), reverse=True)
+
+
+def _title(names: list[str], count: int) -> str:
+    if not names:
+        return "（参加者は自分だけ）"
+    rest = count - 1 - len(names)
+    return "、".join(names) + (f" ほか{rest}人" if rest > 0 else "")
+
+
+@router.post("/channels", status_code=201)
+def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
+    name = optional_name(body.name)
+    others = set(body.member_ids) - {auth.user_id}
+    if not others:
+        raise HTTPException(400, "相手を1人以上選んでください")
+    with ctx.db.write() as db:
+        users = approved_users(db, [auth.user_id, *others])
+        channel = Channel(name=name, created_by=auth.user_id, created_at=ctx.now())
+        db.add(channel)
+        db.flush()
+        first = post_event(ctx, db, channel.id, "created", auth.user_id)
+        add_members(ctx, db, channel.id, users, first.id)
+        audit.record(
+            db,
+            ctx.now(),
+            "channel.created",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"channel:{channel.id}",
+            members=sorted(user.id for user in users),
+        )
+    notify(ctx, [user.id for user in users], channel.id)
+    return {"id": channel.id}
+
+
+@router.get("/channels/{channel_id}")
+def get_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, Any]:
+    with ctx.db.read() as db:
+        membership(db, channel_id, auth.user_id)
+        channel = db.get_one(Channel, channel_id)
+        members = list(
+            db.scalars(
+                select(User)
+                .join(Membership, Membership.user_id == User.id)
+                .where(Membership.channel_id == channel_id, Membership.left_at.is_(None))
+                .order_by(User.department, User.display_name)
+            )
+        )
+    names = [user.display_name for user in members if user.id != auth.user_id]
+    return {
+        "id": channel.id,
+        "name": channel.name,
+        "title": channel.name or _title(names[:4], len(members)),
+        "members": [person(user) for user in members],
+    }
+
+
+@router.patch("/channels/{channel_id}")
+def rename_channel(
+    channel_id: int, body: RenameBody, ctx: Ctx, auth: Ready
+) -> dict[str, str | None]:
+    name = optional_name(body.name)
+    with ctx.db.write() as db:
+        membership(db, channel_id, auth.user_id)
+        channel = db.get_one(Channel, channel_id)
+        channel.name = name
+        post_event(ctx, db, channel_id, "renamed", auth.user_id, body=name or "")
+        audit.record(
+            db,
+            ctx.now(),
+            "channel.renamed",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"channel:{channel_id}",
+        )
+        targets = member_ids(db, channel_id)
+    notify(ctx, targets, channel_id)
+    return {"name": name}
+
+
+@router.post("/channels/{channel_id}/invite")
+def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
+    with ctx.db.write() as db:
+        membership(db, channel_id, auth.user_id)
+        current = set(member_ids(db, channel_id))
+        users = [u for u in approved_users(db, body.user_ids) if u.id not in current]
+        for user in users:
+            event = post_event(ctx, db, channel_id, "invited", auth.user_id, user.id)
+            # 招待された時点以降だけを見られるようにする
+            add_members(ctx, db, channel_id, [user], event.id)
+            db.flush()
+            audit.record(
+                db,
+                ctx.now(),
+                "channel.invited",
+                actor_id=auth.user_id,
+                ip=auth.ip,
+                target=f"channel:{channel_id}",
+                user=user.id,
+            )
+        targets = member_ids(db, channel_id)
+    notify(ctx, targets, channel_id)
+    return {"invited": len(users)}
+
+
+@router.post("/channels/{channel_id}/leave")
+def leave_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    with ctx.db.write() as db:
+        member = membership(db, channel_id, auth.user_id)
+        leave(ctx, db, member)
+        views.close(ctx, db, auth.user_id, channel_id)
+        audit.record(
+            db,
+            ctx.now(),
+            "channel.left",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"channel:{channel_id}",
+        )
+        targets = member_ids(db, channel_id)
+    notify(ctx, [*targets, auth.user_id], channel_id)
+    return {"ok": True}
+
+
+@router.get("/channels/{channel_id}/messages")
+def list_messages(
+    channel_id: int,
+    ctx: Ctx,
+    auth: Ready,
+    before: Annotated[int | None, Query(ge=1)] = None,
+) -> dict[str, Any]:
+    with ctx.db.read() as db:
+        member = membership(db, channel_id, auth.user_id)
+        query = select(Message).where(
+            Message.channel_id == channel_id, Message.id >= member.visible_from
+        )
+        if before is not None:
+            query = query.where(Message.id < before)
+        rows = list(db.scalars(query.order_by(Message.id.desc()).limit(PAGE + 1)))
+        page = rows[:PAGE]
+        items = serialize(db, page, member)
+    if page:
+        with ctx.db.write() as db:
+            views.touch(ctx, db, auth.user_id, channel_id, auth.ip, [m.id for m in page])
+    return {"messages": items, "more": len(rows) > PAGE}
+
+
+@router.post("/channels/{channel_id}/messages", status_code=201)
+def post_message(channel_id: int, body: MessageBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
+    text = body.body.replace("\r\n", "\n").replace("\0", "").strip()
+    if not text and not body.file_ids:
+        raise HTTPException(400, "メッセージを入力してください")
+    if len(set(body.file_ids)) != len(body.file_ids):
+        raise HTTPException(400, "同じファイルが重複しています")
+    try:
+        with ctx.db.write() as db:
+            membership(db, channel_id, auth.user_id)
+            message = Message(
+                channel_id=channel_id,
+                author_id=auth.user_id,
+                kind="user",
+                body=text,
+                client_id=body.client_id,
+                created_at=ctx.now(),
+            )
+            db.add(message)
+            db.flush()
+            for file_id in body.file_ids:
+                file = db.get(StoredFile, file_id)
+                if (
+                    file is None
+                    or file.uploader_id != auth.user_id
+                    or file.channel_id != channel_id
+                    or file.message_id is not None
+                ):
+                    raise HTTPException(400, "添付できないファイルが含まれています")
+                file.message_id = message.id
+            audit.record(
+                db,
+                ctx.now(),
+                "message.posted",
+                actor_id=auth.user_id,
+                ip=auth.ip,
+                target=f"message:{message.id}",
+                channel=channel_id,
+                files=body.file_ids,
+            )
+            targets = member_ids(db, channel_id)
+    except IntegrityError:
+        # 通信が途切れて同じ投稿が再送された場合は、登録済みのものを返す
+        with ctx.db.read() as db:
+            existing = db.scalar(
+                select(Message.id).where(
+                    Message.author_id == auth.user_id,
+                    Message.client_id == body.client_id,
+                    Message.channel_id == channel_id,
+                )
+            )
+        if existing is None:
+            raise HTTPException(409, "投稿できませんでした") from None
+        return {"id": existing}
+    notify(ctx, targets, channel_id)
+    return {"id": message.id}
+
+
+@router.delete("/messages/{message_id}")
+def delete_message(message_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    with ctx.db.write() as db:
+        message, _ = visible_message(db, message_id, auth.user_id)
+        if message.author_id != auth.user_id or message.kind != "user":
+            raise HTTPException(403, "自分のメッセージだけを削除できます")
+        if message.deleted_at is not None:
+            return {"ok": True}
+        message.body = ""
+        message.deleted_at = ctx.now()
+        db.execute(delete(Reaction).where(Reaction.message_id == message_id))
+        files = list(db.scalars(select(StoredFile).where(StoredFile.message_id == message_id)))
+        for file in files:
+            db.delete(file)
+        audit.record(
+            db,
+            ctx.now(),
+            "message.deleted",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"message:{message_id}",
+            channel=message.channel_id,
+            files=[file.id for file in files],
+        )
+        targets = member_ids(db, message.channel_id)
+    for file in files:
+        remove_stored(ctx.settings, file.storage_name)
+    ctx.db.purge_wal()
+    notify(ctx, targets, message.channel_id)
+    return {"ok": True}
+
+
+@router.put("/messages/{message_id}/reactions/{kind}")
+def add_reaction(message_id: int, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    return _react(ctx, auth, message_id, kind, on=True)
+
+
+@router.delete("/messages/{message_id}/reactions/{kind}")
+def remove_reaction(message_id: int, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    return _react(ctx, auth, message_id, kind, on=False)
+
+
+def _react(ctx: Ctx, auth: Ready, message_id: int, kind: str, *, on: bool) -> dict[str, bool]:
+    if kind not in REACTIONS:
+        raise HTTPException(400, "使用できないリアクションです")
+    with ctx.db.write() as db:
+        message, _ = visible_message(db, message_id, auth.user_id)
+        if message.kind != "user" or message.deleted_at is not None:
+            raise HTTPException(400, "このメッセージにはリアクションを付けられません")
+        current = db.get(Reaction, (message_id, auth.user_id, kind))
+        if on and current is None:
+            db.add(Reaction(message_id=message_id, user_id=auth.user_id, kind=kind))
+        elif not on and current is not None:
+            db.delete(current)
+        targets = member_ids(db, message.channel_id)
+    notify(ctx, targets, message.channel_id)
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/read")
+def mark_read(channel_id: int, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    with ctx.db.write() as db:
+        member = membership(db, channel_id, auth.user_id)
+        latest = db.scalar(select(func.max(Message.id)).where(Message.channel_id == channel_id))
+        position = min(body.message_id, latest or 0)
+        if position <= member.last_read_id:
+            return {"ok": True}
+        member.last_read_id = position
+        targets = member_ids(db, channel_id)
+    ctx.hub.publish_read(channel_id, targets)
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/close")
+def close_view(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    with ctx.db.write() as db:
+        views.close(ctx, db, auth.user_id, channel_id)
+    return {"ok": True}
+
+
+@router.get("/events")
+async def events(request: Request, ctx: Ctx, auth: Ready) -> StreamingResponse:
+    token = request.cookies.get(COOKIE, "")
+    subscriber = ctx.hub.subscribe(auth.user_id, auth.session_id)
+
+    def still_valid() -> bool:
+        with ctx.db.read() as db:
+            found = find_session(ctx, db, token)
+        return found is not None and found[2] == "ready"
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            # 認証の確認から登録までの間に失効した場合に備える
+            if not await asyncio.to_thread(still_valid):
+                yield 'data: {"type": "logout"}\n\n'
+                return
+            yield 'data: {"type": "resync"}\n\n'
+            checked = time.monotonic()
+            while True:
+                item: dict[str, Any] | None
+                try:
+                    item = await asyncio.wait_for(subscriber.queue.get(), HEARTBEAT)
+                    chunk = f"data: {json.dumps(item)}\n\n"
+                except TimeoutError:
+                    item, chunk = {}, ": ping\n\n"
+                if item is not None and time.monotonic() - checked >= HEARTBEAT:
+                    checked = time.monotonic()
+                    if not await asyncio.to_thread(still_valid):
+                        item = None
+                if item is None:
+                    yield 'data: {"type": "logout"}\n\n'
+                    return
+                yield chunk
+        finally:
+            ctx.hub.unsubscribe(subscriber)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"},
+    )

@@ -11,7 +11,7 @@ from app.db import Database
 from app.hub import Hub
 from app.scanner import Scanner
 from app.security import SecretBox
-from app.throttle import FailureThrottle, RateCounter
+from app.throttle import FailureThrottle, RateCounter, RecentlySeen
 
 
 @dataclass
@@ -25,6 +25,7 @@ class Context:
     login_throttle: FailureThrottle
     token_throttle: FailureThrottle
     downloads: RateCounter
+    partial_reads: RecentlySeen
 
     def now(self) -> datetime:
         return self.clock.now()

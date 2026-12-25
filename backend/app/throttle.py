@@ -46,6 +46,28 @@ class FailureThrottle:
                 del self._blocked[key]
 
 
+class RecentlySeen:
+    """同じ組み合わせが一定時間内に続いたかを判定する。"""
+
+    def __init__(self, window: timedelta) -> None:
+        self._window = window
+        self._seen: dict[tuple[int, str], datetime] = {}
+        self._lock = Lock()
+
+    def check(self, key: tuple[int, str], now: datetime) -> bool:
+        with self._lock:
+            last = self._seen.get(key)
+            if last is not None and now - last < self._window:
+                return True
+            self._seen[key] = now
+            return False
+
+    def cleanup(self, now: datetime) -> None:
+        with self._lock:
+            for key in [k for k, v in self._seen.items() if v <= now - self._window]:
+                del self._seen[key]
+
+
 class RateCounter:
     """一定時間内の回数を数える。上限を超えた瞬間だけTrueを返す。"""
 

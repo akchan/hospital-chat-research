@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from urllib.parse import quote
+
+import pytest
+from conftest import MEMBER, Browser, World
+
+from app.models import ChannelView
+
+
+@pytest.fixture
+def alice(world: World, admin: Browser) -> Browser:
+    return world.member(admin, "alice")
+
+
+@pytest.fixture
+def bob(world: World, admin: Browser) -> Browser:
+    return world.member(admin, "bob")
+
+
+def messages(browser: Browser, channel: int) -> list[dict]:
+    response = browser.get(f"/api/channels/{channel}/messages")
+    assert response.status_code == 200, response.text
+    return response.json()["messages"]
+
+
+def test_non_member_cannot_reach_anything(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob, name="秘密の相談")
+    message = world.post(alice, channel, "本文").json()["id"]
+    file = world.upload(alice, channel, b"data").json()["id"]
+    # 管理者も、参加していなければ一般ユーザと同じ扱いになる
+    for outsider in [admin, world.member(admin, MEMBER)]:
+        for method, path, body in [
+            ("GET", f"/api/channels/{channel}", None),
+            ("PATCH", f"/api/channels/{channel}", {"name": "x"}),
+            ("GET", f"/api/channels/{channel}/messages", None),
+            (
+                "POST",
+                f"/api/channels/{channel}/messages",
+                {"body": "x", "client_id": "client-xyz"},
+            ),
+            ("POST", f"/api/channels/{channel}/invite", {"user_ids": [outsider.user_id]}),
+            ("POST", f"/api/channels/{channel}/leave", None),
+            ("POST", f"/api/channels/{channel}/read", {"message_id": message}),
+            ("POST", f"/api/channels/{channel}/files", None),
+            ("DELETE", f"/api/messages/{message}", None),
+            ("PUT", f"/api/messages/{message}/reactions/like", None),
+            ("GET", f"/api/files/{file}", None),
+            ("DELETE", f"/api/files/{file}", None),
+        ]:
+            response = outsider.request(method, path, json=body)
+            assert response.status_code == 404, (method, path, response.text)
+        assert outsider.get("/api/channels").json() == []
+        params = {"exclude_channel": channel}
+        assert outsider.get("/api/users", params=params).status_code == 404
+
+
+def test_missing_channel_looks_the_same(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(bob, alice)
+    alice.post(f"/api/channels/{channel}/leave")
+    existing = alice.get(f"/api/channels/{channel}")
+    missing = alice.get("/api/channels/99999")
+    assert (existing.status_code, existing.text) == (missing.status_code, missing.text)
+
+
+def test_invited_user_sees_only_later_messages(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, admin)
+    old = world.post(alice, channel, "招待前").json()["id"]
+    file = world.upload(alice, channel, b"data").json()["id"]
+    world.post(alice, channel, "招待前の添付", [file])
+    alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
+    world.post(alice, channel, "招待後")
+    assert [m["body"] for m in messages(bob, channel)] == ["招待後", ""]
+    assert messages(bob, channel)[1]["kind"] == "invited"
+    assert bob.get(f"/api/files/{file}").status_code == 404
+    assert bob.put(f"/api/messages/{old}/reactions/like").status_code == 404
+    older = bob.get(f"/api/channels/{channel}/messages", params={"before": old + 1})
+    assert older.json()["messages"] == []
+
+
+def test_rejoined_user_sees_only_messages_after_rejoining(
+    world: World, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    world.post(alice, channel, "退出前")
+    assert bob.post(f"/api/channels/{channel}/leave").status_code == 200
+    assert bob.get(f"/api/channels/{channel}/messages").status_code == 404
+    world.post(alice, channel, "不在中")
+    alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
+    world.post(alice, channel, "再参加後")
+    assert [m["body"] for m in messages(bob, channel)] == ["再参加後", ""]
+
+
+def test_paging(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    for n in range(60):
+        world.post(alice, channel, f"{n}")
+    first = bob.get(f"/api/channels/{channel}/messages").json()
+    assert len(first["messages"]) == 50
+    assert first["more"] is True
+    second = bob.get(
+        f"/api/channels/{channel}/messages", params={"before": first["messages"][-1]["id"]}
+    ).json()
+    assert len(second["messages"]) == 11
+    assert second["more"] is False
+
+
+def test_resent_message_is_stored_once(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    body = {"body": "一度だけ", "client_id": "client-same"}
+    url = f"/api/channels/{channel}/messages"
+    assert alice.post(url, json=body).json() == alice.post(url, json=body).json()
+    assert [m["body"] for m in messages(bob, channel)].count("一度だけ") == 1
+
+
+def test_message_limits(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    assert world.post(alice, channel, "あ" * 4000).status_code == 201
+    assert world.post(alice, channel, "あ" * 4001).status_code == 422
+    assert world.post(alice, channel, "  \n ").status_code == 400
+
+
+def test_read_count_and_unread(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    message = world.post(alice, channel, "読んで").json()["id"]
+    assert bob.get("/api/channels").json()[0]["unread"] == 1
+    assert alice.get("/api/channels").json()[0]["unread"] == 0
+    assert messages(alice, channel)[0]["read_count"] == 0
+    bob.post(f"/api/channels/{channel}/read", json={"message_id": message})
+    alice.post(f"/api/channels/{channel}/read", json={"message_id": message})
+    # 投稿者自身は数えない
+    assert messages(alice, channel)[0]["read_count"] == 1
+    assert bob.get("/api/channels").json()[0]["unread"] == 0
+
+
+def test_read_position_cannot_exceed_latest(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    bob.post(f"/api/channels/{channel}/read", json={"message_id": 10**9})
+    world.post(alice, channel, "あとから")
+    assert messages(alice, channel)[0]["read_count"] == 0
+
+
+def test_reactions_show_counts_but_not_names(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    message = world.post(alice, channel, "どうぞ").json()["id"]
+    for _ in range(2):
+        assert bob.put(f"/api/messages/{message}/reactions/heart").status_code == 200
+    assert bob.put(f"/api/messages/{message}/reactions/skull").status_code == 400
+    shown = messages(alice, channel)[0]["reactions"]
+    assert shown == [{"kind": "heart", "count": 1, "mine": False}]
+    assert messages(bob, channel)[0]["reactions"][0]["mine"] is True
+    bob.delete(f"/api/messages/{message}/reactions/heart")
+    assert messages(alice, channel)[0]["reactions"] == []
+
+
+def test_only_author_can_delete(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    message = world.post(alice, channel, "取り消す予定").json()["id"]
+    assert bob.delete(f"/api/messages/{message}").status_code == 403
+    assert alice.delete(f"/api/messages/{message}").status_code == 200
+    shown = messages(bob, channel)[0]
+    assert (shown["deleted"], shown["body"]) == (True, "")
+    assert bob.get("/api/channels").json()[0]["unread"] == 0
+    assert bob.put(f"/api/messages/{message}/reactions/like").status_code == 400
+
+
+def test_system_message_cannot_be_deleted(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    created = messages(alice, channel)[-1]
+    assert created["kind"] == "created"
+    assert alice.delete(f"/api/messages/{created['id']}").status_code == 403
+
+
+def test_deleted_text_is_not_left_on_disk(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    marker = "UNIQUE-DELETED-TEXT-"
+    file = world.upload(alice, channel, b"attached", "UNIQUE-FILE-NAME.bin").json()["id"]
+    message = world.post(alice, channel, marker * 150, [file]).json()["id"]
+    alice.delete(f"/api/messages/{message}")
+    path = world.ctx.settings.db_path
+    raw = path.read_bytes() + path.with_name(path.name + "-wal").read_bytes()
+    assert marker.encode() not in raw
+    assert b"UNIQUE-FILE-NAME" not in raw
+    assert list(world.ctx.settings.files_dir.iterdir()) == []
+
+
+def test_rename_and_default_title(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    assert alice.get("/api/channels").json()[0]["title"] == "職員bob"
+    assert bob.get("/api/channels").json()[0]["title"] == "職員alice"
+    bob.patch(f"/api/channels/{channel}", json={"name": "3階病棟"})
+    assert alice.get("/api/channels").json()[0]["title"] == "3階病棟"
+    assert alice.patch(f"/api/channels/{channel}", json={"name": "a\u202eb"}).status_code == 400
+
+
+def test_only_active_users_can_be_invited(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    admin.post(f"/api/admin/users/{bob.user_id}/suspend")
+    body = {"name": "", "member_ids": [bob.user_id]}
+    assert alice.post("/api/channels", json=body).status_code == 400
+    found = [u["id"] for u in alice.get("/api/users").json()["users"]]
+    assert bob.user_id not in found
+
+
+def test_user_search_does_not_reveal_login_id(world: World, alice: Browser, bob: Browser) -> None:
+    result = alice.get("/api/users", params={"q": "職員bob"})
+    assert [u["name"] for u in result.json()["users"]] == ["職員bob"]
+    assert "login_id" not in result.text
+    assert alice.get("/api/users", params={"q": "%"}).json()["users"] == []
+
+
+def test_channel_member_limit(
+    world: World, alice: Browser, bob: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.channels.MAX_MEMBERS", 1)
+    body = {"name": "", "member_ids": [bob.user_id]}
+    assert alice.post("/api/channels", json=body).status_code == 400
+    assert alice.get("/api/channels").json() == []
+
+
+def test_view_is_logged_once_with_range(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    first = messages(bob, channel)[-1]["id"]
+    last = world.post(alice, channel, "続き").json()["id"]
+    messages(bob, channel)
+    assert "channel.viewed" not in world.actions()
+    bob.post(f"/api/channels/{channel}/close")
+    assert world.actions().count("channel.viewed") == 1
+    with world.ctx.db.read() as db:
+        assert db.get(ChannelView, (bob.user_id, channel)) is None
+    connection = sqlite3.connect(world.ctx.settings.db_path)
+    detail = connection.execute(
+        "SELECT detail FROM audit_logs WHERE action = 'channel.viewed'"
+    ).fetchone()[0]
+    connection.close()
+    assert f'"first_message": {first}' in detail
+    assert f'"last_message": {last}' in detail
+
+
+def test_audit_log_has_no_content(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob, name="名前を残さない")
+    file = world.upload(alice, channel, b"data", quote("患者名入り.png")).json()["id"]
+    world.post(alice, channel, "本文を残さない", [file])
+    alice.get(f"/api/files/{file}")
+    connection = sqlite3.connect(world.ctx.settings.db_path)
+    rows = connection.execute("SELECT action, target, detail FROM audit_logs").fetchall()
+    connection.close()
+    dump = str([(action, target, json.loads(detail)) for action, target, detail in rows])
+    for word in ["名前を残さない", "患者名", "本文を残さない"]:
+        assert word not in dump
