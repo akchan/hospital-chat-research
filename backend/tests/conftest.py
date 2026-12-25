@@ -21,6 +21,7 @@ from app.scanner import ScannerUnavailableError, ScanResult
 
 # 固定のパスワードをコードに書かないよう、実行のたびに作る
 PASSWORD = security.new_temp_password()
+ADMIN = "admin"
 MEMBER = "n0001"
 HOST = "chat.test"
 
