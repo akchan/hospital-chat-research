@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import time
 import zipfile
+import zlib
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -230,6 +232,28 @@ def test_unposted_files_are_limited(world: World, pair: tuple[Browser, Browser, 
     assert world.upload(alice, channel, b"x" * 60).status_code == 429
     world.post(alice, channel, "", [first])
     assert world.upload(alice, channel, b"x" * 60).status_code == 201
+
+
+def audio_with_compressed_tag(size: int) -> bytes:
+    def length(n: int) -> bytes:
+        return bytes([(n >> 21) & 127, (n >> 14) & 127, (n >> 7) & 127, n & 127])
+
+    packer = zlib.compressobj(9)
+    packed = packer.compress(b"\x00")
+    for _ in range(size // 1024 // 1024):
+        packed += packer.compress(b"A" * 1024 * 1024)
+    body = length(size % 2**28) + packed + packer.flush()
+    frame = b"TIT2" + length(len(body)) + b"\x00\x09" + body
+    return b"ID3\x04\x00\x00" + length(len(frame)) + frame + (b"\xff\xfb\x90\x00" + bytes(413)) * 20
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="メモリの上限はLinuxでだけ設定できる")
+def test_compressed_audio_tag_cannot_exhaust_memory(tmp_path: Path) -> None:
+    small, large = tmp_path / "small.mp3", tmp_path / "large.mp3"
+    small.write_bytes(audio_with_compressed_tag(10 * 1024 * 1024))
+    large.write_bytes(audio_with_compressed_tag(1200 * 1024 * 1024))
+    assert inspect_safely(small, "small.mp3").preview_type == "audio/mpeg"
+    assert inspect_safely(large, "large.mp3").preview_type is None
 
 
 def test_progressive_jpeg_bomb_is_cut_off(tmp_path: Path) -> None:

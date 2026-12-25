@@ -15,6 +15,7 @@ import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import BoundedSemaphore
 
 import mutagen
 from mutagen.flac import FLAC
@@ -74,21 +75,24 @@ class Inspection:
 
 MEMORY_LIMIT = 768 * 1024 * 1024
 CPU_SECONDS = 5
+# 同時に判定する数。メモリの合計が、コンテナの上限（compose.yamlのmem_limit）に収まるようにする
+_slots = BoundedSemaphore(2)
 WALL_SECONDS = 15
 
 
 def inspect_safely(path: Path, name: str) -> Inspection:
     """制限を超えたら、中身を検査できないファイルとして扱う。"""
     try:
-        done = subprocess.run(  # noqa: S603
-            [sys.executable, "-m", "app.inspection", str(path)],
-            input=name.encode(),
-            capture_output=True,
-            timeout=WALL_SECONDS,
-            check=True,
-            cwd=Path(__file__).parent.parent,
-            env={"PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"},
-        )
+        with _slots:
+            done = subprocess.run(  # noqa: S603
+                [sys.executable, "-m", "app.inspection", str(path)],
+                input=name.encode(),
+                capture_output=True,
+                timeout=WALL_SECONDS,
+                check=True,
+                cwd=Path(__file__).parent.parent,
+                env={"PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"},
+            )
         return Inspection(**json.loads(done.stdout))
     except (subprocess.SubprocessError, ValueError, TypeError):
         return Inspection(warning="unscannable")
@@ -100,6 +104,9 @@ def main() -> None:
     # macOSではメモリの上限を設定できない。本番のLinuxでは必ず設定される
     with contextlib.suppress(ValueError):
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+    # メモリが足りなくなったときは、API本体ではなくこのプロセスを終了させる
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text("1000")
     found = inspect(Path(sys.argv[1]), sys.stdin.buffer.read().decode())
     json.dump({"preview_type": found.preview_type, "warning": found.warning}, sys.stdout)
 
