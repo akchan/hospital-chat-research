@@ -101,13 +101,9 @@ function PasswordStep() {
           ログイン
         </Button>
       </form>
-      <p className="mt-6 text-sm text-muted-foreground">
-        はじめて使う場合は、管理者から受け取った登録用トークンで
-        <Link to="/register" className="text-primary underline">
-          利用を申請
-        </Link>
-        してください。パスワードを忘れた場合は、管理者に連絡してください。
-      </p>
+      <Link to="/register" className="mt-6 block text-center text-sm text-primary underline">
+        新規登録はコチラ
+      </Link>
     </AuthCard>
   );
 }
@@ -144,11 +140,11 @@ function CodeForm({
     >
       {children}
       <Field label="6桁のコード">
-            name="code"
         {(props) => (
           <Input
             {...props}
             inputMode="numeric"
+            name="code"
             autoComplete="one-time-code"
             required
             autoFocus

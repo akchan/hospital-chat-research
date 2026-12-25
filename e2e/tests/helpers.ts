@@ -73,7 +73,8 @@ export async function issueTokens(admin: Page, count: number): Promise<string[]>
 }
 
 export async function register(page: Page, token: string, account: Account, department: string) {
-  await page.goto("/register");
+  await page.goto("/login");
+  await page.getByRole("link", { name: "新規登録はコチラ" }).click();
   await page.getByLabel("登録用トークン").fill(token);
   await page.getByLabel("職員番号").fill(account.loginId);
   await page.getByLabel("氏名").fill(account.name);
