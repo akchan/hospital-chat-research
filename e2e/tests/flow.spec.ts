@@ -116,7 +116,14 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
     const received = bobPage.getByRole("article").filter({ hasText: "おはようございます" });
     await received.getByRole("button", { name: "リアクションを付ける" }).click();
     await received.getByRole("button", { name: /^ハート/ }).click();
-    await expect(alicePage.getByRole("button", { name: "ハート 1" })).toBeVisible();
+    // 自分の投稿には、人数だけが表示される
+    await expect(alicePage.getByRole("button", { name: "ハート 1" })).toBeDisabled();
+    await expect(
+      alicePage
+        .getByRole("article")
+        .filter({ hasText: "おはようございます" })
+        .getByRole("button", { name: "リアクションを付ける" }),
+    ).toHaveCount(0);
   });
 
   await test.step("ファイルアップロード：png、jpg、svg、html", async () => {

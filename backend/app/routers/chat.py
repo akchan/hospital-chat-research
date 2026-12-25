@@ -464,6 +464,8 @@ def _react(ctx: Ctx, auth: Ready, message_id: int, kind: str, *, on: bool) -> di
         message, _ = visible_message(db, message_id, auth.user_id)
         if message.kind != "user" or message.deleted_at is not None:
             raise HTTPException(400, "このメッセージにはリアクションを付けられません")
+        if on and message.author_id == auth.user_id:
+            raise HTTPException(400, "自分の投稿にはリアクションを付けられません")
         current = db.get(Reaction, (message_id, auth.user_id, kind))
         if on and current is None:
             db.add(Reaction(message_id=message_id, user_id=auth.user_id, kind=kind))

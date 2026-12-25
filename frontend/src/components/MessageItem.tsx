@@ -174,16 +174,18 @@ function UserMessage({
           </div>
           {!message.deleted && (
             <div className="flex shrink-0">
-              <button
-                type="button"
-                className={ACTION}
-                aria-label="リアクションを付ける"
-                title="リアクションを付ける"
-                aria-expanded={choosing}
-                onClick={() => setChoosing(!choosing)}
-              >
-                <SmilePlus className="size-4" />
-              </button>
+              {!mine && (
+                <button
+                  type="button"
+                  className={ACTION}
+                  aria-label="リアクションを付ける"
+                  title="リアクションを付ける"
+                  aria-expanded={choosing}
+                  onClick={() => setChoosing(!choosing)}
+                >
+                  <SmilePlus className="size-4" />
+                </button>
+              )}
               {mine && <DeleteButton message={message} onDeleted={refresh} />}
             </div>
           )}
@@ -234,7 +236,8 @@ function Reactions({
             aria-label={`${label} ${reaction?.count ?? 0}`}
             aria-pressed={reaction?.mine ?? false}
             title={label}
-            disabled={react.isPending}
+            // 自分の投稿には付けられない。以前に付けたものは取り消せる
+            disabled={react.isPending || (message.mine && !reaction?.mine)}
             className={cn(
               "flex h-7 items-center gap-1 rounded-full border bg-surface px-2",
               reaction?.mine && "border-primary bg-primary-soft",

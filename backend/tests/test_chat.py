@@ -185,6 +185,7 @@ def test_reactions_show_counts_but_not_names(world: World, alice: Browser, bob: 
     for _ in range(2):
         assert bob.put(f"/api/messages/{message}/reactions/heart").status_code == 200
     assert bob.put(f"/api/messages/{message}/reactions/skull").status_code == 400
+    assert alice.put(f"/api/messages/{message}/reactions/heart").status_code == 400
     shown = messages(alice, channel)[0]["reactions"]
     assert shown == [{"kind": "heart", "count": 1, "mine": False}]
     assert messages(bob, channel)[0]["reactions"][0]["mine"] is True
