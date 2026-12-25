@@ -1,7 +1,7 @@
 """ピーク時の負荷をかけ、仕様の合格条件を満たすかを測る。
 
 - 750人がSSEを接続したまま、全体で毎秒15件を投稿する
-- 通知を受けた利用者は、画面と同じAPIを呼ぶ
+- 通知を受けた利用者は、画面と同じAPIを呼ぶ（5人に4人はチャンネルを、1人は一覧を表示中とする）
 - 主要なAPIの応答時間の95パーセンタイルが0.5秒以内なら合格
 
 ログインの手順は対象外とし、負荷試験用のDBにセッションを直接作る。
@@ -58,9 +58,11 @@ def prepare(count: int) -> list[tuple[str, int]]:
 
 
 class Person:
-    def __init__(self, client: httpx.AsyncClient, token: str, channel: int) -> None:
+    def __init__(self, client: httpx.AsyncClient, token: str, channel: int, listing: bool) -> None:
         self.client = client
         self.channel = channel
+        # チャンネルを開かず、一覧だけを表示している人
+        self.listing = listing
         self.headers = {"Cookie": f"{COOKIE}={token}", "Origin": BASE}
         self.dirty: set[str] = set()
         self.wake = asyncio.Event()
@@ -107,6 +109,9 @@ class Person:
             if "logout" in kinds:
                 errors["logout"] += 1
                 return
+            if self.listing:
+                await self.call("channels", "GET", "/channels")
+                continue
             # 新着だけの通知なら、画面は最後に表示したメッセージより後だけを取得する
             only_new = kinds == {"posted"} and self.read > 0
             query = f"?after={self.read}" if only_new else ""
@@ -167,7 +172,10 @@ async def main() -> None:
     accounts = prepare(options.users)
     limits = httpx.Limits(max_connections=None, max_keepalive_connections=500)
     async with httpx.AsyncClient(limits=limits, timeout=30) as client:
-        people = [Person(client, token, channel) for token, channel in accounts]
+        people = [
+            Person(client, token, channel, listing=index % 5 == 0)
+            for index, (token, channel) in enumerate(accounts)
+        ]
         ready = asyncio.Semaphore(0)
         tasks = []
         for index, person in enumerate(people):
