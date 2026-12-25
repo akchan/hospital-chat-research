@@ -44,7 +44,9 @@ def _check_files(db_path: Path, directory: Path) -> int:
 
 def backup(settings: Settings, now: datetime) -> Path:
     """稼働中でも実行できる。完成するまでは別名で書き、途中のものを復元に使わせない。"""
+    os.umask(0o077)
     settings.backup_dir.mkdir(parents=True, exist_ok=True)
+    settings.backup_dir.chmod(0o700)
     destination = settings.backup_dir / f"{PREFIX}{now:%Y%m%dT%H%M%SZ}"
     working = destination.with_name(f"{destination.name}.partial")
     if destination.exists():
@@ -61,7 +63,7 @@ def backup(settings: Settings, now: datetime) -> Path:
     missing = 0
     for name, _ in _stored_files(copy):
         try:
-            shutil.copy2(settings.files_dir / name, working / "files" / name)
+            shutil.copyfile(settings.files_dir / name, working / "files" / name)
         except FileNotFoundError:
             # DBを写したあとに投稿が削除された場合。バックアップ側からも登録を消す
             missing += 1
@@ -92,8 +94,11 @@ def _rotate(settings: Settings) -> None:
         shutil.rmtree(old)
 
 
-def restore(settings: Settings, name: str) -> None:
-    """APIを停止した状態で実行する。復元後は全員がログインし直す。"""
+def restore(settings: Settings, name: str, now: datetime) -> list[str]:
+    """APIを停止した状態で実行する。復元後は全員がログインし直す。
+
+    バックアップより後に行った停止や権限の解除は元に戻るため、差のあるユーザを返す。
+    """
     source = settings.backup_dir / name
     if source not in list_backups(settings):
         raise BackupError(f"バックアップが見つかりません: {name}")
@@ -105,16 +110,71 @@ def restore(settings: Settings, name: str) -> None:
     settings.files_dir.mkdir(parents=True, exist_ok=True)
     for path in (source / "files").iterdir():
         temporary = settings.files_dir / f"{path.name}.restoring"
-        shutil.copy2(path, temporary)
+        shutil.copyfile(path, temporary)
+        temporary.chmod(0o644)
         os.replace(temporary, settings.files_dir / path.name)
     incoming = settings.db_path.with_name("restoring.sqlite3")
-    shutil.copy2(source / DB_NAME, incoming)
+    shutil.copyfile(source / DB_NAME, incoming)
+    incoming.chmod(0o600)
+    differences, last_ids = _compare(settings.db_path, incoming)
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
     with closing(sqlite3.connect(incoming)) as db, db:
         db.execute("DELETE FROM sessions")
+        # 配布済みのトークンは使用済みかどうかが分からなくなるため、すべて失効させる
+        db.execute("UPDATE token_batches SET revoked_at = ? WHERE revoked_at IS NULL", (stamp,))
+        for table, last_id in last_ids.items():
+            # 復元前に使った番号を、別の記録に割り当てない
+            db.execute(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?", (last_id, table)
+            )
+        db.execute(
+            "INSERT INTO audit_logs (at, action, target, attention, detail) VALUES (?, ?, ?, 1, ?)",
+            (
+                stamp,
+                "backup.restored",
+                f"backup:{name}",
+                json.dumps({"changed_users": len(differences)}),
+            ),
+        )
+    if settings.db_path.exists():
+        # バックアップ後の監査ログを失わないよう、復元前のDBを残す
+        kept = settings.db_path.with_name(f"before-restore-{now:%Y%m%dT%H%M%SZ}.sqlite3")
+        os.replace(settings.db_path, kept)
+        kept.chmod(0o600)
     for suffix in ("-wal", "-shm"):
         settings.db_path.with_name(settings.db_path.name + suffix).unlink(missing_ok=True)
     os.replace(incoming, settings.db_path)
     check_database(settings.db_path)
+    return differences
+
+
+def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
+    """復元で状態、管理者権限、認証情報が変わるユーザを調べる。"""
+    columns = "id, login_id, status, is_admin, password_hash, totp_secret"
+    if not current.exists():
+        return [], {}
+    try:
+        with closing(sqlite3.connect(current)) as db:
+            now_users = {row[0]: row for row in db.execute(f"SELECT {columns} FROM users")}  # noqa: S608
+            last_ids = dict(db.execute("SELECT name, seq FROM sqlite_sequence"))
+    except sqlite3.DatabaseError:
+        return ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"], {}
+    with closing(sqlite3.connect(incoming)) as db:
+        old_users = {row[0]: row for row in db.execute(f"SELECT {columns} FROM users")}  # noqa: S608
+    result = []
+    for user_id, row in now_users.items():
+        old = old_users.get(user_id)
+        if old is None:
+            result.append(f"{row[1]}: バックアップにないため、登録がなくなります")
+            continue
+        changes = [
+            f"状態 {row[2]} → {old[2]}" if row[2] != old[2] else "",
+            f"管理者 {bool(row[3])} → {bool(old[3])}" if row[3] != old[3] else "",
+            "パスワードか二要素認証が以前のものに戻る" if row[4:] != old[4:] else "",
+        ]
+        if any(changes):
+            result.append(f"{row[1]}: " + "、".join(filter(None, changes)))
+    return result, last_ids
 
 
 def _refuse_while_running(settings: Settings) -> None:

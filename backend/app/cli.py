@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app import audit, backup, security
 from app.bootstrap import build_context
 from app.channels import add_members, post_event
+from app.clock import SystemClock
 from app.config import Settings
 from app.context import Context
 from app.deps import end_sessions
@@ -140,10 +141,13 @@ def main(argv: list[str] | None = None) -> None:
     settings = Settings.from_env()
     if options.command == "restore":
         try:
-            backup.restore(settings, options.name)
+            differences = backup.restore(settings, options.name, SystemClock().now())
         except backup.BackupError as error:
             sys.exit(str(error))
-        print("復元しました。全員のログインを解除しています")
+        print("復元しました。全員のログインを解除し、登録用トークンをすべて失効させました")
+        if differences:
+            print("次のユーザは復元前と異なります。APIを起動する前に対応を決めてください")
+            print("\n".join(f"  {line}" for line in differences))
         return
     if options.command == "list-backups":
         for path in backup.list_backups(settings):

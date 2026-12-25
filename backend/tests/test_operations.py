@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app import backup, cli
 from app.main import create_app
-from app.models import LoginSession, Message, StoredFile, User
+from app.models import AuditLog, LoginSession, Message, StoredFile, TokenBatch, User
 
 IMPOSTOR = "test9999"
 
@@ -22,13 +22,17 @@ def test_backup_and_restore(world: World) -> None:
     world.post(member, channel, "残る投稿", [file])
     name = backup.backup(settings, world.ctx.now()).name
     world.post(member, channel, "失われる投稿")
+    unused = world.token(admin)
+    admin.post(f"/api/admin/users/{member.user_id}/suspend")
+    last_audit = len(world.actions())
 
     with pytest.raises(backup.BackupError, match="停止"):
-        backup.restore(settings, name)
+        backup.restore(settings, name, world.ctx.now())
     world.ctx.db.close()
     for path in settings.files_dir.iterdir():
         path.unlink()
-    backup.restore(settings, name)
+    differences = backup.restore(settings, name, world.ctx.now())
+    assert differences == ["n0001: 状態 suspended → approved"]
 
     app = create_app(settings, clock=FakeClock(), scanner=FakeScanner(), background=False)
     with app.state.context.db.read() as db:
@@ -36,6 +40,14 @@ def test_backup_and_restore(world: World) -> None:
         assert bodies == ["残る投稿"]
         assert db.scalar(select(LoginSession).limit(1)) is None
         stored = db.get_one(StoredFile, file)
+        latest = db.scalar(select(AuditLog).order_by(AuditLog.id.desc()).limit(1))
+        assert (latest.action, latest.attention) == ("backup.restored", True)
+        assert latest.id > last_audit
+        assert latest.at == world.ctx.now()
+        assert all(batch.revoked_at for batch in db.scalars(select(TokenBatch)))
+    assert unused
+    kept = next(settings.db_path.parent.glob("before-restore-*"))
+    assert "user.suspended" in kept.read_bytes().decode("latin-1")
     assert (settings.files_dir / stored.storage_name).read_bytes() == b"content"
     app.state.context.db.close()
 
@@ -48,9 +60,9 @@ def test_damaged_backup_is_refused(world: World) -> None:
     world.ctx.db.close()
     next((path / "files").iterdir()).write_bytes(b"short")
     with pytest.raises(backup.BackupError):
-        backup.restore(settings, path.name)
+        backup.restore(settings, path.name, world.ctx.now())
     with pytest.raises(backup.BackupError):
-        backup.restore(settings, "../data")
+        backup.restore(settings, "../data", world.ctx.now())
 
 
 def test_old_backups_are_rotated(world: World) -> None:

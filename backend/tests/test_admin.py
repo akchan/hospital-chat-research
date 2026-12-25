@@ -109,12 +109,13 @@ def test_inactive_filter(world: World, admin: Browser) -> None:
     assert [u["login_id"] for u in result["users"]] == [MEMBER]
 
 
-def test_csv_is_safe_for_spreadsheets(world: World, admin: Browser) -> None:
-    world.register(admin, MEMBER, display_name="=1+1")
+@pytest.mark.parametrize("name", ["=1+1", "＝1+1", "@SUM(A1)", "－1", "+1"])
+def test_csv_is_safe_for_spreadsheets(world: World, admin: Browser, name: str) -> None:
+    world.register(admin, MEMBER, display_name=name)
     response = admin.get("/api/admin/users.csv", params={"status": "pending"})
     assert response.content.startswith(b"\xef\xbb\xbf")
     rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
-    assert rows[1][1] == "'=1+1"
+    assert rows[1][1] == f"'{name}"
 
 
 def test_token_is_never_shown_again(world: World, admin: Browser) -> None:

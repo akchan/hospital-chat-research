@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Annotated, Any
@@ -51,8 +52,10 @@ def csv_response(filename: str, header: list[str], rows: Iterable[list[Any]]) ->
 
 
 def _safe_cell(value: Any) -> str:
+    """Excelは先頭の空白や全角の記号も数式の始まりとして扱うことがある。"""
     text = "" if value is None else str(value)
-    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
+    head = unicodedata.normalize("NFKC", text).lstrip()[:1]
+    return f"'{text}" if head and head in "=+-@" else text
 
 
 # ---- 登録用トークン ----
