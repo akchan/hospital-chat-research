@@ -9,6 +9,7 @@ import {
   login,
   newAccount,
   newPage,
+  newPassword,
   register,
   send,
   statePath,
@@ -108,6 +109,32 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
   await enroll(page, dan);
 
   const manage = async () => {
+test("パスワードを変更すると、別の端末だけがログアウトされる", async ({ browser }) => {
+  const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
+  const [page, another] = [await newPage(browser), await newPage(browser)];
+  const emi = newAccount("e0005", "江川 五");
+  const tokens = await issueTokens(admin, 1);
+  await register(page, tokens[0] ?? "", emi, "総務部");
+  await approve(admin, [emi]);
+  await fillLogin(page, emi.loginId, emi.password);
+  await enroll(page, emi);
+  await login(another, emi);
+
+  await page.goto("/account");
+  // パスワードマネージャーが、職員番号と新しいパスワードを組み合わせるための欄
+  await expect(page.locator('input[autocomplete="username"]')).toHaveValue(emi.loginId);
+  await page.getByLabel("現在のパスワード").fill(emi.password);
+  const password = newPassword();
+  await page.getByLabel("新しいパスワード", { exact: true }).fill(password);
+  await page.getByLabel("新しいパスワード（もう一度）").fill(password);
+  const reconnected = page.waitForResponse("**/api/events");
+  await page.getByRole("button", { name: "パスワードを変更" }).click();
+  await expect(another).toHaveURL(/\/login$/);
+  expect((await reconnected).status()).toBe(200);
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByText("パスワードを変更しました")).toBeVisible();
+});
+
     await admin.goto("/admin/users");
     await admin.getByRole("button", { name: `${dan.name}（${dan.loginId}）を管理` }).click();
   };

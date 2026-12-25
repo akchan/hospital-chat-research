@@ -357,7 +357,7 @@ def change_password(
             )
     if problem:
         raise HTTPException(400, problem)
-    ctx.hub.close(user_id=auth.user_id)
+    ctx.hub.close(user_id=auth.user_id, renewed_session_id=auth.session_id)
     set_cookie(ctx, response, token)
     return {"step": step}
 

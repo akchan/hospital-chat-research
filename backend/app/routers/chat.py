@@ -28,6 +28,7 @@ from app.channels import (
     visible_message,
 )
 from app.deps import COOKIE, Ctx, Ready, find_session
+from app.hub import RECONNECT
 from app.models import Channel, Membership, Message, Reaction, StoredFile, User
 from app.schemas import ChannelBody, InviteBody, MessageBody, ReadBody, RenameBody, clean_line
 from app.storage import remove_stored
@@ -470,6 +471,9 @@ async def events(request: Request, ctx: Ctx, auth: Ready) -> StreamingResponse:
                     checked = time.monotonic()
                     if not await asyncio.to_thread(still_valid):
                         item = None
+                if item is RECONNECT:
+                    # 応答を終えると、ブラウザが自動で接続し直す
+                    return
                 if item is None:
                     yield 'data: {"type": "logout"}\n\n'
                     return

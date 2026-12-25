@@ -15,7 +15,7 @@ from app import security
 from app.channels import notify, publish_reads
 from app.config import Settings
 from app.deps import find_session
-from app.hub import Hub
+from app.hub import RECONNECT, Hub
 from app.models import SyslogState
 from app.syslog import SyslogForwarder, format_message
 
@@ -100,6 +100,18 @@ def test_hub_overflow_requests_resync() -> None:
             hub.publish([1], {"n": n})
         await asyncio.sleep(0)
         assert subscriber.queue.get_nowait() == {"type": "resync"}
+
+    asyncio.run(scenario())
+
+
+def test_own_stream_reconnects_after_password_change() -> None:
+    async def scenario() -> None:
+        hub = Hub()
+        own, other = hub.subscribe(1, 10), hub.subscribe(1, 11)
+        hub.close(user_id=1, renewed_session_id=10)
+        await asyncio.sleep(0)
+        assert own.queue.get_nowait() is RECONNECT
+        assert other.queue.get_nowait() is None
 
     asyncio.run(scenario())
 

@@ -10,6 +10,7 @@ from typing import Any
 
 MAX_STREAMS_PER_USER = 10
 READ_INTERVAL = 3.0
+RECONNECT = {"type": "reconnect"}
 
 
 @dataclass(eq=False)
@@ -75,8 +76,17 @@ class Hub:
             pending, self._pending_reads = self._pending_reads, set()
         return pending
 
-    def close(self, *, user_id: int | None = None, session_id: int | None = None) -> None:
-        """条件に合う接続を切る。どちらも指定しなければすべて切る。"""
+    def close(
+        self,
+        *,
+        user_id: int | None = None,
+        session_id: int | None = None,
+        renewed_session_id: int | None = None,
+    ) -> None:
+        """条件に合う接続を切る。どちらも指定しなければすべて切る。
+
+        renewed_session_idの接続には、ログアウトではなく新しいCookieでの再接続を求める。
+        """
         with self._lock:
             targets = [
                 s
@@ -86,4 +96,4 @@ class Hub:
                 and (session_id is None or s.session_id == session_id)
             ]
         for subscriber in targets:
-            subscriber.push(None)
+            subscriber.push(RECONNECT if subscriber.session_id == renewed_session_id else None)
