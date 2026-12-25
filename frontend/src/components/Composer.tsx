@@ -140,7 +140,8 @@ export function Composer({ channelId }: { channelId: number }) {
         </Button>
         <Textarea
           aria-label="メッセージ"
-          placeholder="メッセージを入力（Ctrl+Enterで送信）"
+          placeholder="メッセージを入力"
+          title="Ctrl+Enterで送信"
           rows={Math.min(8, Math.max(1, body.split("\n").length))}
           maxLength={4000}
           className="min-h-9 resize-none"
