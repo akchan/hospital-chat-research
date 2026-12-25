@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -148,29 +149,40 @@ def restore(settings: Settings, name: str, now: datetime) -> list[str]:
     return differences
 
 
+USER_COLUMNS = "SELECT id, login_id, status, is_admin, password_hash, totp_secret FROM users"
+ACTIVE_MEMBERS = "SELECT channel_id, user_id FROM memberships WHERE left_at IS NULL"
+
+
 def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
-    """復元で状態、管理者権限、認証情報が変わるユーザを調べる。"""
-    columns = "id, login_id, status, is_admin, password_hash, totp_secret"
+    """復元で状態、管理者権限、認証情報、参加チャンネルが変わるユーザを調べる。"""
+    unknown = ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"], {}
     if not current.exists():
-        return [], {}
+        return unknown
     try:
         with closing(sqlite3.connect(current)) as db:
-            now_users = {row[0]: row for row in db.execute(f"SELECT {columns} FROM users")}  # noqa: S608
+            now_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
+            now_members = set(db.execute(ACTIVE_MEMBERS))
             last_ids = dict(db.execute("SELECT name, seq FROM sqlite_sequence"))
     except sqlite3.DatabaseError:
-        return ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"], {}
+        return unknown
     with closing(sqlite3.connect(incoming)) as db:
-        old_users = {row[0]: row for row in db.execute(f"SELECT {columns} FROM users")}  # noqa: S608
+        old_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
+        old_members = set(db.execute(ACTIVE_MEMBERS))
+    regained = Counter(user_id for _, user_id in old_members - now_members)
     result = []
-    for user_id, row in now_users.items():
-        old = old_users.get(user_id)
-        if old is None:
-            result.append(f"{row[1]}: バックアップにないため、登録がなくなります")
+    for user_id in sorted(now_users.keys() | old_users.keys()):
+        row, old = now_users.get(user_id), old_users.get(user_id)
+        if row is None or old is None:
+            known = row or old
+            assert known is not None
+            gone = "登録がなくなります" if old is None else "現在のDBにない登録が戻ります"
+            result.append(f"{known[1]}: {gone}")
             continue
         changes = [
             f"状態 {row[2]} → {old[2]}" if row[2] != old[2] else "",
             f"管理者 {bool(row[3])} → {bool(old[3])}" if row[3] != old[3] else "",
             "パスワードか二要素認証が以前のものに戻る" if row[4:] != old[4:] else "",
+            f"退出した{regained[user_id]}チャンネルに再び参加" if regained[user_id] else "",
         ]
         if any(changes):
             result.append(f"{row[1]}: " + "、".join(filter(None, changes)))

@@ -24,6 +24,7 @@ def test_backup_and_restore(world: World) -> None:
     world.post(member, channel, "失われる投稿")
     unused = world.token(admin)
     admin.post(f"/api/admin/users/{member.user_id}/suspend")
+    admin.post(f"/api/channels/{channel}/leave")
     last_audit = len(world.actions())
 
     with pytest.raises(backup.BackupError, match="停止"):
@@ -32,7 +33,10 @@ def test_backup_and_restore(world: World) -> None:
     for path in settings.files_dir.iterdir():
         path.unlink()
     differences = backup.restore(settings, name, world.ctx.now())
-    assert differences == ["n0001: 状態 suspended → approved"]
+    assert differences == [
+        "admin: 退出した1チャンネルに再び参加",
+        "n0001: 状態 suspended → approved",
+    ]
 
     app = create_app(settings, clock=FakeClock(), scanner=FakeScanner(), background=False)
     with app.state.context.db.read() as db:
