@@ -12,8 +12,10 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.context import Context
-from app.models import Membership, Message, Reaction, StoredFile, User
+from app.deps import Auth
+from app.models import Channel, Membership, Message, Reaction, StoredFile, User
 
 MAX_MEMBERS = 500
 READ_COUNT_MESSAGES = 50
@@ -129,9 +131,83 @@ def post_event(
     return message
 
 
-def leave(ctx: Context, db: Session, member: Membership) -> None:
+def leave(ctx: Context, db: Session, member: Membership, actor: Auth) -> None:
+    """本人の退出、またはアプリの管理者による退出。"""
     member.left_at = ctx.now()
     post_event(ctx, db, member.channel_id, "left", member.user_id)
+    ensure_owner(ctx, db, member.channel_id, actor)
+
+
+def owned_channel(db: Session, channel_id: int, user_id: int) -> Channel:
+    membership(db, channel_id, user_id)
+    channel = db.get_one(Channel, channel_id)
+    if channel.owner_id != user_id:
+        raise HTTPException(403, "この操作はチャンネル管理者だけができます")
+    return channel
+
+
+def ensure_owner(ctx: Context, db: Session, channel_id: int, actor: Auth | None) -> None:
+    """管理者が退出したり停止されたりしていれば、参加が最も早い人に引き継ぐ。"""
+    channel = db.get_one(Channel, channel_id)
+    candidates = _active_member_ids(db, channel_id)
+    if candidates and channel.owner_id not in candidates:
+        _set_owner(ctx, db, channel, candidates[0], actor)
+
+
+def ensure_owners(
+    ctx: Context, db: Session, user_id: int, actor: Auth | None
+) -> dict[int, list[int]]:
+    """利用の停止や再開に合わせて、参加中の全チャンネルの管理者を引き継ぐ。通知先を返す。"""
+    db.flush()
+    channel_ids = list(
+        db.scalars(
+            select(Membership.channel_id).where(
+                Membership.user_id == user_id, Membership.left_at.is_(None)
+            )
+        )
+    )
+    for channel_id in channel_ids:
+        ensure_owner(ctx, db, channel_id, actor)
+    return {channel_id: member_ids(db, channel_id) for channel_id in channel_ids}
+
+
+def transfer_owner(ctx: Context, db: Session, channel: Channel, user_id: int, actor: Auth) -> None:
+    if user_id not in _active_member_ids(db, channel.id):
+        raise HTTPException(400, "参加中で、利用できる人を選んでください")
+    if channel.owner_id != user_id:
+        _set_owner(ctx, db, channel, user_id, actor)
+
+
+def _active_member_ids(db: Session, channel_id: int) -> list[int]:
+    return list(
+        db.scalars(
+            select(Membership.user_id)
+            .join(User, User.id == Membership.user_id)
+            .where(
+                Membership.channel_id == channel_id,
+                Membership.left_at.is_(None),
+                User.status == "approved",
+            )
+            .order_by(Membership.id)
+        )
+    )
+
+
+def _set_owner(
+    ctx: Context, db: Session, channel: Channel, user_id: int, actor: Auth | None
+) -> None:
+    channel.owner_id = user_id
+    # アプリの管理者の操作で変わることもあるため、操作した人は表示用のデータに含めない
+    post_event(ctx, db, channel.id, "owner", user_id, user_id)
+    audit.record(
+        db,
+        ctx.now(),
+        "channel.owner_changed",
+        actor_id=actor.user_id if actor else None,
+        ip=actor.ip if actor else None,
+        target=f"channel:{channel.id}",
+        user=user_id,
+    )
 
 
 def person(user: User) -> dict[str, Any]:

@@ -69,7 +69,9 @@ def create_users(ctx: Context, count: int) -> Created | None:
 
 def _create_channel(ctx: Context, db: Session, number: int, members: list[User]) -> None:
     owner = members[0].id
-    channel = Channel(name=f"テスト用 {number}", created_by=owner, created_at=ctx.now())
+    channel = Channel(
+        name=f"テスト用 {number}", created_by=owner, owner_id=owner, created_at=ctx.now()
+    )
     db.add(channel)
     db.flush()
     first = post_event(ctx, db, channel.id, "created", owner)

@@ -120,6 +120,8 @@ class Channel(Base):
     name: Mapped[str | None] = mapped_column(String(50))
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime]
+    # チャンネル管理者。利用できる参加者がいる間は、必ずその中の1人になる
+    owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
 
 
 class Membership(Base):
@@ -159,7 +161,7 @@ class Message(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    # user / created / invited / left / renamed
+    # user / created / invited / left / removed / owner / renamed
     kind: Mapped[str] = mapped_column(String(16))
     body: Mapped[str] = mapped_column(Text, default="")
     target_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))

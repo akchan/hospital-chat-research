@@ -8,15 +8,22 @@ from pathlib import Path
 from threading import Thread
 
 import pytest
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
 from argon2 import PasswordHasher
 from conftest import MEMBER, Browser, World
+from sqlalchemy import text
 
 from app import security
+from app.bootstrap import MIGRATIONS
 from app.channels import notify, publish_reads
 from app.config import Settings
+from app.db import Database
 from app.deps import find_session
 from app.hub import RECONNECT, Hub
-from app.models import SyslogState
+from app.models import Base, SyslogState
 from app.syslog import SyslogForwarder, format_message
 
 
@@ -41,6 +48,50 @@ def test_secret_cannot_be_moved_between_users() -> None:
     box = security.SecretBox(b"k" * 32)
     with pytest.raises(RuntimeError):
         box.decrypt(box.encrypt("secret", "totp:1"), "totp:2")
+
+
+def test_existing_channels_get_owner(tmp_path: Path) -> None:
+    db = Database(tmp_path / "chat.sqlite3")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with db.write_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0001")
+        for user, status in [(1, "approved"), (2, "suspended"), (3, "approved"), (4, "approved")]:
+            connection.execute(
+                text(
+                    "INSERT INTO users (id, login_id, display_name, department, password_hash,"
+                    " status, is_admin, must_change_password, totp_last_step, failed_count,"
+                    " created_at) VALUES (:id, 'u' || :id, 'n', 'd', 'h', :status, 0, 0, 0, 0,"
+                    " '2026-12-25')"
+                ),
+                {"id": user, "status": status},
+            )
+        # チャンネルごとの (参加者, 退出済みか)。作成者はどれも1
+        for channel, members in {
+            1: [(3, False), (1, False)],
+            2: [(1, True), (2, False), (4, False), (3, False)],
+            3: [(1, True)],
+        }.items():
+            connection.execute(
+                text("INSERT INTO channels (id, created_by, created_at) VALUES (:id, 1, '2026')"),
+                {"id": channel},
+            )
+            for user, left in members:
+                connection.execute(
+                    text(
+                        "INSERT INTO memberships (channel_id, user_id, joined_at, left_at,"
+                        " visible_from, last_read_id) VALUES (:channel, :user, '2026', :left, 1, 0)"
+                    ),
+                    {"channel": channel, "user": user, "left": "2026" if left else None},
+                )
+        command.upgrade(config, "head")
+        owners = connection.execute(text("SELECT owner_id FROM channels ORDER BY id")).scalars()
+        assert list(owners) == [1, 4, None]
+        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        command.downgrade(config, "0001")
+        assert len(connection.execute(text("SELECT * FROM memberships")).all()) == 7
+    db.close()
 
 
 def test_hub_delivers_only_to_targets() -> None:

@@ -73,6 +73,15 @@ class InviteBody(Body):
     user_ids: Ids
 
 
+class MemberBody(Body):
+    user_id: int
+
+
+class LeaveBody(Body):
+    # チャンネル管理者が退出するときの、次の管理者。省略すると自動で選ぶ
+    successor_id: int | None = None
+
+
 class MessageBody(Body):
     body: Annotated[str, Field(max_length=4000)] = ""
     file_ids: Annotated[list[str], Field(max_length=5)] = []

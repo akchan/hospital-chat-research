@@ -22,15 +22,26 @@ from app.channels import (
     member_ids,
     membership,
     notify,
+    owned_channel,
     person,
     post_event,
     serialize,
+    transfer_owner,
     visible_message,
 )
 from app.deps import COOKIE, Ctx, Ready, find_session
 from app.hub import RECONNECT
 from app.models import Channel, Membership, Message, Reaction, StoredFile, User
-from app.schemas import ChannelBody, InviteBody, MessageBody, ReadBody, RenameBody, clean_line
+from app.schemas import (
+    ChannelBody,
+    InviteBody,
+    LeaveBody,
+    MemberBody,
+    MessageBody,
+    ReadBody,
+    RenameBody,
+    clean_line,
+)
 from app.storage import remove_stored
 
 router = APIRouter(prefix="/api")
@@ -168,7 +179,9 @@ def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     name = optional_name(body.name)
     with ctx.db.write() as db:
         users = approved_users(db, [auth.user_id, *body.member_ids])
-        channel = Channel(name=name, created_by=auth.user_id, created_at=ctx.now())
+        channel = Channel(
+            name=name, created_by=auth.user_id, owner_id=auth.user_id, created_at=ctx.now()
+        )
         db.add(channel)
         db.flush()
         first = post_event(ctx, db, channel.id, "created", auth.user_id)
@@ -204,6 +217,7 @@ def get_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, Any]:
         "id": channel.id,
         "name": channel.name,
         "title": channel.name or _title(names[:4], len(members)),
+        "owner_id": channel.owner_id,
         "members": [person(user) for user in members],
     }
 
@@ -257,11 +271,18 @@ def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str
 
 
 @router.post("/channels/{channel_id}/leave")
-def leave_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def leave_channel(
+    channel_id: int, ctx: Ctx, auth: Ready, body: LeaveBody | None = None
+) -> dict[str, bool]:
     views.flush(ctx)
     with ctx.db.write() as db:
         member = membership(db, channel_id, auth.user_id)
-        leave(ctx, db, member)
+        if body is not None and body.successor_id is not None:
+            if body.successor_id == auth.user_id:
+                raise HTTPException(400, "自分以外の人を選んでください")
+            channel = owned_channel(db, channel_id, auth.user_id)
+            transfer_owner(ctx, db, channel, body.successor_id, auth)
+        leave(ctx, db, member, auth)
         views.close(ctx, db, auth.user_id, channel_id)
         audit.record(
             db,
@@ -273,6 +294,41 @@ def leave_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
         )
         targets = member_ids(db, channel_id)
     notify(ctx, [*targets, auth.user_id], channel_id)
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/owner")
+def change_owner(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    with ctx.db.write() as db:
+        channel = owned_channel(db, channel_id, auth.user_id)
+        transfer_owner(ctx, db, channel, body.user_id, auth)
+        targets = member_ids(db, channel_id)
+    notify(ctx, targets, channel_id)
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/remove")
+def remove_member(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    views.flush(ctx)
+    with ctx.db.write() as db:
+        owned_channel(db, channel_id, auth.user_id)
+        if body.user_id == auth.user_id:
+            raise HTTPException(400, "自分が抜けるときは「退出」を使ってください")
+        member = membership(db, channel_id, body.user_id)
+        member.left_at = ctx.now()
+        post_event(ctx, db, channel_id, "removed", auth.user_id, body.user_id)
+        views.close(ctx, db, body.user_id, channel_id)
+        audit.record(
+            db,
+            ctx.now(),
+            "channel.removed",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"channel:{channel_id}",
+            user=body.user_id,
+        )
+        targets = member_ids(db, channel_id)
+    notify(ctx, [*targets, body.user_id], channel_id)
     return {"ok": True}
 
 

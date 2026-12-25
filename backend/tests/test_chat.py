@@ -13,10 +13,12 @@ from sqlalchemy.exc import OperationalError
 from app import maintenance, views
 from app.models import ChannelView
 
+ALICE, CAROL = "alice", "carol"
+
 
 @pytest.fixture
 def alice(world: World, admin: Browser) -> Browser:
-    return world.member(admin, "alice")
+    return world.member(admin, ALICE)
 
 
 @pytest.fixture
@@ -49,6 +51,8 @@ def test_non_member_cannot_reach_anything(
             ),
             ("POST", f"/api/channels/{channel}/invite", {"user_ids": [outsider.user_id]}),
             ("POST", f"/api/channels/{channel}/leave", None),
+            ("POST", f"/api/channels/{channel}/owner", {"user_id": outsider.user_id}),
+            ("POST", f"/api/channels/{channel}/remove", {"user_id": alice.user_id}),
             ("POST", f"/api/channels/{channel}/read", {"message_id": message}),
             ("POST", f"/api/channels/{channel}/files", None),
             ("DELETE", f"/api/messages/{message}", None),
@@ -243,6 +247,109 @@ def test_channel_can_be_created_alone(world: World, alice: Browser, bob: Browser
     body = {"name": "準備用", "member_ids": [alice.user_id]}
     named = alice.post("/api/channels", json=body).json()["id"]
     assert len(alice.get(f"/api/channels/{named}").json()["members"]) == 1
+
+
+def owner(browser: Browser, channel: int) -> int:
+    return int(browser.get(f"/api/channels/{channel}").json()["owner_id"])
+
+
+def test_only_owner_can_remove_members(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    carol = world.member(admin, CAROL)
+    channel = world.channel(alice, bob, carol)
+    url = f"/api/channels/{channel}"
+    file = world.upload(alice, channel, b"data").json()["id"]
+    world.post(alice, channel, "資料", [file])
+    messages(bob, channel)
+    assert owner(bob, channel) == alice.user_id
+
+    for path, target in [("remove", carol), ("remove", alice), ("owner", bob)]:
+        response = bob.post(f"{url}/{path}", json={"user_id": target.user_id})
+        assert response.status_code == 403, path
+    assert alice.post(f"{url}/remove", json={"user_id": alice.user_id}).status_code == 400
+    assert alice.post(f"{url}/remove", json={"user_id": admin.user_id}).status_code == 404
+
+    assert alice.post(f"{url}/remove", json={"user_id": bob.user_id}).json() == {"ok": True}
+    assert bob.get(url).status_code == 404
+    assert bob.get(f"/api/files/{file}").status_code == 404
+    assert bob.get("/api/channels").json() == []
+    event = messages(carol, channel)[0]
+    assert (event["kind"], event["author"]["id"]) == ("removed", alice.user_id)
+    assert event["target"]["id"] == bob.user_id
+    assert {"channel.removed", "channel.viewed"} <= set(world.actions())
+    # 招待し直された場合も、見られるのは再参加した時点から
+    carol.post(f"{url}/invite", json={"user_ids": [bob.user_id]})
+    assert [m["kind"] for m in messages(bob, channel)] == ["invited"]
+
+
+def test_owner_can_be_transferred(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    carol = world.member(admin, CAROL)
+    channel = world.channel(alice, bob, carol)
+    url = f"/api/channels/{channel}"
+    outsider = world.member(admin, "dan")
+    assert alice.post(f"{url}/owner", json={"user_id": outsider.user_id}).status_code == 400
+    assert alice.post(f"{url}/owner", json={"user_id": carol.user_id}).status_code == 200
+    assert owner(bob, channel) == carol.user_id
+    assert messages(bob, channel)[0]["target"]["id"] == carol.user_id
+    assert alice.post(f"{url}/remove", json={"user_id": bob.user_id}).status_code == 403
+    assert "channel.owner_changed" in world.actions()
+
+    # 管理者でない人は、退出時に次の管理者を選べない
+    body = {"successor_id": bob.user_id}
+    assert alice.post(f"{url}/leave", json=body).status_code == 403
+    assert carol.post(f"{url}/leave", json={"successor_id": carol.user_id}).status_code == 400
+    assert carol.post(f"{url}/leave", json={"successor_id": outsider.user_id}).status_code == 400
+    assert carol.post(f"{url}/leave", json=body).status_code == 200
+    assert owner(bob, channel) == bob.user_id
+
+
+def test_owner_is_handed_over_automatically(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    carol = world.member(admin, CAROL)
+    channel = world.channel(alice)
+    url = f"/api/channels/{channel}"
+    for user in [carol, bob]:
+        alice.post(f"{url}/invite", json={"user_ids": [user.user_id]})
+    # 管理者でない人が退出しても変わらない。管理者が退出すると、参加が早い人に引き継ぐ
+    dan = world.member(admin, "dan")
+    alice.post(f"{url}/invite", json={"user_ids": [dan.user_id]})
+    dan.post(f"{url}/leave")
+    assert owner(bob, channel) == alice.user_id
+    alice.post(f"{url}/leave")
+    assert owner(bob, channel) == carol.user_id
+
+    # 停止された場合も引き継ぎ、再開しても元には戻さない
+    account = f"/api/admin/users/{carol.user_id}"
+    admin.post(f"{account}/suspend")
+    assert owner(bob, channel) == bob.user_id
+    admin.post(f"{account}/resume")
+    world.login(carol, CAROL)
+    assert owner(bob, channel) == bob.user_id
+    response = bob.post(f"{url}/owner", json={"user_id": carol.user_id})
+    assert response.status_code == 200
+
+    # アプリの管理者による退出でも引き継ぐ。操作した人は参加者に見せない
+    admin.post(f"{account}/leave-all")
+    assert owner(bob, channel) == bob.user_id
+    assert admin.user_id not in [m["author"]["id"] for m in messages(bob, channel)]
+
+
+def test_channel_without_active_members_gets_owner_on_resume(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    for user in [alice, bob]:
+        admin.post(f"/api/admin/users/{user.user_id}/suspend")
+    admin.post(f"/api/admin/users/{alice.user_id}/resume")
+    fresh = world.browser()
+    world.login(fresh, ALICE)
+    code = world.code(alice.secret)
+    assert fresh.post("/api/auth/totp", json={"code": code}).status_code == 200
+    assert owner(fresh, channel) == alice.user_id
 
 
 def test_only_active_users_can_be_invited(

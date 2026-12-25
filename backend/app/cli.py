@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app import audit, backup, security, testdata
 from app.bootstrap import build_context
+from app.channels import ensure_owners
 from app.clock import SystemClock
 from app.config import Settings
 from app.context import Context
@@ -37,6 +38,7 @@ def recover_admin(ctx: Context, login_id: str) -> None:
         user.failed_count = 0
         user.locked_until = None
         end_sessions(db, user.id)
+        ensure_owners(ctx, db, user.id, None)
         audit.record(
             db, ctx.now(), "admin.recovered", actor_id=None, ip=None, target=f"user:{user.id}"
         )

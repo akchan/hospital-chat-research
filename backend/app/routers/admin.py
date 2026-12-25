@@ -15,7 +15,7 @@ from sqlalchemy import ColumnElement, Select, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app import audit, security, views
-from app.channels import leave, member_ids, notify
+from app.channels import ensure_owners, leave, member_ids, notify
 from app.context import Context
 from app.deps import Admin, Auth, Ctx, end_sessions
 from app.models import AuditLog, Membership, RegistrationToken, TokenBatch, User
@@ -305,9 +305,13 @@ def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
         _keep_one_admin(db, user)
         user.status = "suspended"
         end_sessions(db, user.id)
+        channels.update(ensure_owners(ctx, db, user.id, auth))
 
+    channels: dict[int, list[int]] = {}
     _change(ctx, auth, user_id, "user.suspended", apply)
     ctx.hub.close(user_id=user_id)
+    for channel_id, user_ids in channels.items():
+        notify(ctx, user_ids, channel_id)
     return {"ok": True}
 
 
@@ -315,8 +319,12 @@ def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 def resume(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.status = "approved"
+        channels.update(ensure_owners(ctx, db, user.id, auth))
 
+    channels: dict[int, list[int]] = {}
     _change(ctx, auth, user_id, "user.resumed", apply)
+    for channel_id, user_ids in channels.items():
+        notify(ctx, user_ids, channel_id)
     return {"ok": True}
 
 
@@ -409,7 +417,7 @@ def leave_all(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
             raise HTTPException(404, "ユーザが見つかりません")
         active = Membership.user_id == user_id, Membership.left_at.is_(None)
         for member in list(db.scalars(select(Membership).where(*active))):
-            leave(ctx, db, member)
+            leave(ctx, db, member, auth)
             views.close(ctx, db, user_id, member.channel_id)
             targets[member.channel_id] = [*member_ids(db, member.channel_id), user_id]
         audit.record(
