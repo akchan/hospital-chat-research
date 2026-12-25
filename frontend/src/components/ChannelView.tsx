@@ -39,8 +39,10 @@ export function ChannelView({ channelId }: { channelId: number }) {
   const items = messages.data?.pages.flatMap((page) => page.messages).reverse() ?? [];
   const latest = items.at(-1)?.id ?? 0;
   useReadMark(channelId, latest);
-  const scroller = useStickyScroll(items.at(0)?.id ?? 0, latest);
+  const scroller = useStickyScroll(!channel.isError, items.at(0)?.id ?? 0, latest);
 
+  // 退出させられたときに開いていた画面を、招待し直されたときに表示しない
+  if (channel.isError && dialog) setDialog(null);
   if (channel.isError) {
     return (
       <div className="grid gap-3 p-6">
@@ -174,12 +176,13 @@ function useReadMark(channelId: number, latest: number) {
 }
 
 /** 一番下を見ているときは新着に合わせて動かし、過去の分を読み足したときは位置を保つ。 */
-function useStickyScroll(first: number, latest: number) {
+function useStickyScroll(shown: boolean, first: number, latest: number) {
   const ref = useRef<HTMLDivElement>(null);
   const state = useRef({ first: 0, height: 0, bottom: true });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
+    state.current = { first: 0, height: 0, bottom: true };
     let top = element.scrollTop;
     const onScroll = () => {
       if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
@@ -193,6 +196,7 @@ function useStickyScroll(first: number, latest: number) {
     // 画像の読み込みや入力欄の大きさで高さが変わったときも、一番下を保つ
     const observer = new ResizeObserver(() => {
       if (state.current.bottom) element.scrollTop = element.scrollHeight;
+      state.current.height = element.scrollHeight;
     });
     element.addEventListener("scroll", onScroll, { passive: true });
     observer.observe(element);
@@ -201,7 +205,8 @@ function useStickyScroll(first: number, latest: number) {
       element.removeEventListener("scroll", onScroll);
       observer.disconnect();
     };
-  }, []);
+    // エラー表示から戻ると要素が作り直されるため、そのたびに付け直す
+  }, [shown]);
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
@@ -212,6 +217,6 @@ function useStickyScroll(first: number, latest: number) {
       element.scrollTop = element.scrollHeight;
     }
     state.current = { ...previous, first, height: element.scrollHeight };
-  }, [first, latest]);
+  }, [shown, first, latest]);
   return ref;
 }

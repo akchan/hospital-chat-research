@@ -137,7 +137,7 @@ function UserMessage({
       >
         {!mine && !continued && <AuthorName author={author} />}
         <div className={cn("flex max-w-full items-end gap-1.5", mine && "flex-row-reverse")}>
-          <div className={cn("grid min-w-0 gap-1.5", mine && "justify-items-end")}>
+          <div className={cn("flex min-w-0 flex-col gap-1.5", mine ? "items-end" : "items-start")}>
             {(message.deleted || message.body) && (
               <p
                 className={cn(
