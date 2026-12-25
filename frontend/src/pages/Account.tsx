@@ -30,10 +30,7 @@ export function AccountPage({ me }: { me: Me }) {
           </p>
         </Card>
         <Card>
-          <h2 className="mb-1 font-semibold">パスワードの変更</h2>
-          <p className="mb-4 text-sm text-muted-foreground">
-            変更すると、他の端末ではログアウトされます。
-          </p>
+          <h2 className="mb-4 font-semibold">パスワードの変更</h2>
           <div className="grid gap-4">
             {changed && <Alert tone="primary">パスワードを変更しました</Alert>}
             <PasswordForm loginId={me.login_id} onDone={() => setChanged(true)} />
