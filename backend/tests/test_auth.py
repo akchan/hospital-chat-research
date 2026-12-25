@@ -21,6 +21,21 @@ def test_first_admin_must_change_password_and_enroll(world: World) -> None:
     assert me["is_admin"] is True
 
 
+def test_first_password_expires(world: World) -> None:
+    password = security.new_temp_password()
+    with world.ctx.db.write() as db:
+        user = db.scalar(select(User).where(User.login_id == "admin"))
+        user.password_hash = security.hash_password(password)
+    world.clock.advance(hours=24)
+    assert world.try_login(world.browser(), "admin", password).status_code == 401
+
+
+def test_invalid_client_address_is_ignored(world: World, admin: Browser) -> None:
+    world.try_login(world.browser("<script>"), "admin", WRONG)
+    entry = admin.get("/api/admin/audit", params={"action": "login.failed"}).json()["entries"][0]
+    assert entry["ip"] == "testclient"
+
+
 def test_registration_requires_approval(world: World, admin: Browser) -> None:
     assert world.register(admin, MEMBER).status_code == 201
     browser = world.browser()

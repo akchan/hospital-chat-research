@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from pathlib import Path
 
 from alembic import command
@@ -18,7 +19,7 @@ from app.hub import Hub
 from app.models import User
 from app.scanner import ClamdScanner, Scanner
 from app.schemas import clean_login_id
-from app.throttle import FailureThrottle, RateCounter
+from app.throttle import FailureThrottle, RateCounter, RecentlySeen
 
 logger = logging.getLogger("app")
 
@@ -52,6 +53,7 @@ def build_context(
         login_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         downloads=RateCounter(settings.bulk_download_limit, settings.bulk_download_window),
+        partial_reads=RecentlySeen(timedelta(minutes=5)),
     )
 
 
@@ -72,6 +74,8 @@ def create_first_admin(ctx: Context) -> str | None:
             status="approved",
             is_admin=True,
             must_change_password=True,
+            # コンテナログに残るため、使われないまま有効であり続けないようにする
+            temp_password_expires_at=ctx.now() + ctx.settings.temp_password_ttl,
             created_at=ctx.now(),
             decided_at=ctx.now(),
         )
@@ -90,7 +94,7 @@ def announce_first_admin(login_id: str, password: str) -> None:
         " 最初の管理者を作成しました\n"
         f"   職員番号（ID）: {login_id}\n"
         f"   仮パスワード  : {password}\n"
-        " 初回ログイン時に変更してください。再表示はできません\n"
+        " 24時間以内にログインして変更してください。再表示はできません\n"
         "==================================================\n",
         flush=True,
     )

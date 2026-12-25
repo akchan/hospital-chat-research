@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+from ipaddress import ip_address
 from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -27,8 +28,11 @@ Ctx = Annotated[Context, Depends(get_context)]
 
 def client_ip(request: Request) -> str:
     """nginxが上書きしたヘッダーを使う。APIのポートにはnginxしか接続できない。"""
-    forwarded = request.headers.get("x-real-ip", "").strip()
-    return (forwarded or (request.client.host if request.client else "unknown"))[:45]
+    peer = request.client.host if request.client else "unknown"
+    try:
+        return str(ip_address(request.headers.get("x-real-ip", "")))
+    except ValueError:
+        return peer
 
 
 ClientIp = Annotated[str, Depends(client_ip)]
