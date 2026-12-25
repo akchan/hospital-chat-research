@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import maintenance, views
+from app import maintenance, testdata, views
 from app.bootstrap import announce_first_admin, build_context, create_first_admin
 from app.channels import publish_reads
 from app.clock import Clock
@@ -173,6 +173,12 @@ def create_app(
         password = await asyncio.to_thread(create_first_admin, context)
         if password is not None:
             announce_first_admin(settings.initial_admin_id, password)
+        if settings.test_users:
+            created = await asyncio.to_thread(testdata.create_users, context, settings.test_users)
+            if created is None:
+                logger.info("TEST_USERS: %s", testdata.NOT_CREATED)
+            else:
+                testdata.announce(created)
         tasks: list[asyncio.Task[None]] = []
         forwarder: SyslogForwarder | None = None
         if background:

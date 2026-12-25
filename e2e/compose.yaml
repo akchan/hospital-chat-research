@@ -4,6 +4,8 @@ name: hospital-chat-e2e
 services:
   nginx:
     ports: !reset []
+  api:
+    environment: { TEST_USERS: "0" }
   playwright:
     build: { context: ., dockerfile: e2e/Dockerfile }
     networks: [web]

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import replace
 
 import pytest
 from conftest import MEMBER, FakeClock, FakeScanner, World
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app import backup, cli
+from app import backup, cli, testdata
 from app.main import create_app
 from app.models import AuditLog, LoginSession, Message, StoredFile, TokenBatch, User
 
@@ -101,12 +103,27 @@ def test_seed_and_test_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     cli.seed(world.ctx, 12)
     found = re.search(r"パスワード: (\S+)", capsys.readouterr().out)
     assert found is not None
-    browser = world.browser()
-    assert world.login(browser, "test0001", found.group(1)) == "totp"
-    cli.test_code(world.ctx, "test0001")
-    code = capsys.readouterr().out.strip()
-    assert browser.post("/api/auth/totp", json={"code": code}).json() == {"step": "ready"}
+    # 使用済みのコードを避けるため、待たずに2回続けてログインできる
+    for _ in range(2):
+        browser = world.browser()
+        assert world.login(browser, "test0001", found.group(1)) == "totp"
+        cli.test_code(world.ctx, "TEST0001")
+        code = capsys.readouterr().out.split()[1]
+        assert browser.post("/api/auth/totp", json={"code": code}).json() == {"step": "ready"}
     assert browser.get("/api/channels").json()[0]["member_count"] == 10
+    cli.test_code(world.ctx, "test0001")
+    wait = re.search(r"使い切りました。(\d+)秒後", capsys.readouterr().out)
+    assert wait is not None
+    world.clock.advance(seconds=int(wait.group(1)) - 1)
+    cli.test_code(world.ctx, "test0001")
+    assert "1秒後" in capsys.readouterr().out
+    world.clock.advance(seconds=1)
+    cli.test_code(world.ctx, None)
+    codes = capsys.readouterr().out.splitlines()
+    assert len(codes) == 12
+    assert all(re.match(r"test\d{4}  \d{6}  ", line) for line in codes)
+    with pytest.raises(SystemExit):
+        cli.seed(world.ctx, 12)
 
     # 所属名を合わせて申請しても、テスト用のユーザとは扱わない
     world.register(admin, IMPOSTOR, department="テスト部門1")
@@ -118,6 +135,27 @@ def test_seed_and_test_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     for login_id in [IMPOSTOR, "admin", "nobody"]:
         with pytest.raises(SystemExit):
             cli.test_code(world.ctx, login_id)
+
+
+def test_users_are_created_on_startup_only_when_configured(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = replace(world.ctx.settings, test_users=3)
+    world.ctx.db.close()
+    for expected in [1, 0]:
+        app = create_app(settings, clock=FakeClock(), scanner=FakeScanner(), background=False)
+        with TestClient(app):
+            output = capsys.readouterr().out
+        assert output.count("テスト用のユーザを作成しました") == expected
+        with app.state.context.db.read() as db:
+            ids = list(db.scalars(select(User.login_id).order_by(User.login_id)))
+        assert ids == ["admin", "test0001", "test0002", "test0003"]
+
+
+def test_users_do_not_replace_existing_ones(world: World) -> None:
+    world.member(world.admin(), "test0002")
+    assert testdata.create_users(world.ctx, 3) is None
+    assert testdata.find_users(world.ctx, None) == []
 
 
 def test_no_code_or_user_exists_by_default(world: World) -> None:

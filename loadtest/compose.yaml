@@ -4,6 +4,8 @@ name: hospital-chat-load
 services:
   nginx:
     ports: !reset []
+  api:
+    environment: { TEST_USERS: "0" }
   loadtest:
     build: { context: ., dockerfile: loadtest/Dockerfile }
     networks: [web]

@@ -33,6 +33,8 @@ class Settings:
     backup_dir: Path = Path("/backups")
     initial_admin_id: str = "admin"
     totp_required: bool = True
+    # 動作確認用。0なら作らない
+    test_users: int = 0
     cookie_secure: bool = False
 
     session_idle: timedelta = timedelta(hours=12)
@@ -85,6 +87,7 @@ class Settings:
             backup_dir=Path(os.environ.get("BACKUP_DIR", "/backups")),
             initial_admin_id=os.environ.get("INITIAL_ADMIN_ID", "").strip() or "admin",
             totp_required=_bool("TOTP_REQUIRED", True),
+            test_users=_int("TEST_USERS", 0, minimum=0),
             cookie_secure=_bool("COOKIE_SECURE", False),
             ip_failure_limit=_int("IP_FAILURE_LIMIT", 50),
             token_ttl=timedelta(days=_int("REGISTRATION_TOKEN_DAYS", 14)),
