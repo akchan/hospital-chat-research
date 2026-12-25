@@ -1,6 +1,12 @@
-import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { useEffect } from "react";
-import { api, ApiError, type Me } from "./api";
+import { api, ApiError, type ChannelSummary, type Me, type Message } from "./api";
 
 export const meQuery = queryOptions({
   queryKey: ["me"],
@@ -28,7 +34,78 @@ export function leaveApp() {
 }
 
 type ServerEvent =
-  { type: "channel" | "read"; channel_id: number } | { type: "resync" } | { type: "logout" };
+  | { type: "channel" | "posted"; channel_id: number }
+  | { type: "read"; channel_id: number; counts: Record<string, number> }
+  | { type: "resync" }
+  | { type: "logout" };
+
+type Pages = InfiniteData<{ messages: Message[]; more: boolean }, number | null>;
+
+const updateReadCounts = (counts: Record<string, number>) => (data: Pages | undefined) =>
+  data && {
+    ...data,
+    pages: data.pages.map((page) => ({
+      ...page,
+      messages: page.messages.map((message) => {
+        const count = counts[message.id];
+        return count === undefined || count === message.read_count
+          ? message
+          : { ...message, read_count: count };
+      }),
+    })),
+  };
+
+/**
+ * 開いているチャンネルへの投稿なら、一覧を取り直さずに並び順だけを更新する。
+ * 一覧の取得が必要な場合はfalseを返す。
+ */
+function markSeen(client: QueryClient, channelId: number): boolean {
+  const open = client
+    .getQueryCache()
+    .find({ queryKey: ["messages", channelId], exact: true })
+    ?.isActive();
+  const channels = client.getQueryData<ChannelSummary[]>(["channels"]);
+  const current = channels?.find((channel) => channel.id === channelId);
+  if (!open || !channels || !current || document.visibilityState !== "visible") return false;
+  client.setQueryData<ChannelSummary[]>(
+    ["channels"],
+    [
+      { ...current, last_at: new Date().toISOString() },
+      ...channels.filter((channel) => channel.id !== channelId),
+    ],
+  );
+  return true;
+}
+
+/** 開いているチャンネルに、新しいメッセージだけを読み足す。 */
+async function appendNew(client: QueryClient, channelId: number) {
+  const queryKey = ["messages", channelId];
+  const latest = client.getQueryData<Pages>(queryKey)?.pages[0]?.messages[0]?.id;
+  if (latest !== undefined) {
+    try {
+      const added = await api<Pages["pages"][number]>(
+        "GET",
+        `/channels/${channelId}/messages?after=${latest}`,
+      );
+      if (!added.more) {
+        client.setQueryData<Pages>(queryKey, (data) => {
+          const [first, ...rest] = data?.pages ?? [];
+          if (!data || !first) return data;
+          const known = new Set(first.messages.map((message) => message.id));
+          const fresh = added.messages.filter((message) => !known.has(message.id));
+          return {
+            ...data,
+            pages: [{ ...first, messages: [...fresh, ...first.messages] }, ...rest],
+          };
+        });
+        return;
+      }
+    } catch {
+      // 失敗したときは、下で全体を取り直す
+    }
+  }
+  await client.invalidateQueries({ queryKey });
+}
 
 /** 更新の通知を受け取り、該当するデータを取り直す。 */
 export function useServerEvents() {
@@ -38,6 +115,29 @@ export function useServerEvents() {
     let timer: number | undefined;
     let stopped = false;
 
+    let flushing: number | undefined;
+    const changed = new Set<string>();
+    const posted = new Set<number>();
+
+    /** 続けて届いた通知をまとめ、大人数のチャンネルで一斉に取得が起きないようにずらす。 */
+    const refresh = (...keys: (string | number)[][]) => {
+      for (const key of keys) changed.add(JSON.stringify(key));
+      flushing ??= window.setTimeout(
+        () => {
+          flushing = undefined;
+          for (const key of changed) {
+            void client.invalidateQueries({ queryKey: JSON.parse(key) as unknown[] });
+          }
+          for (const id of posted) {
+            if (!changed.has(JSON.stringify(["messages", id]))) void appendNew(client, id);
+          }
+          changed.clear();
+          posted.clear();
+        },
+        200 + Math.random() * 600,
+      );
+    };
+
     const connect = () => {
       source = new EventSource("/api/events");
       source.onmessage = (message: MessageEvent<string>) => {
@@ -45,13 +145,17 @@ export function useServerEvents() {
         if (event.type === "logout") {
           source?.close();
           leaveApp();
+        } else if (event.type === "read") {
+          client.setQueryData(["messages", event.channel_id], updateReadCounts(event.counts));
         } else if (event.type === "resync") {
           void client.invalidateQueries();
         } else {
-          void client.invalidateQueries({ queryKey: ["messages", event.channel_id] });
+          const id = event.channel_id;
           if (event.type === "channel") {
-            void client.invalidateQueries({ queryKey: ["channels"] });
-            void client.invalidateQueries({ queryKey: ["channel", event.channel_id] });
+            refresh(["messages", id], ["channels"], ["channel", id]);
+          } else {
+            posted.add(id);
+            refresh(...(markSeen(client, id) ? [] : [["channels"]]));
           }
         }
       };
@@ -72,6 +176,7 @@ export function useServerEvents() {
       stopped = true;
       source?.close();
       window.clearTimeout(timer);
+      window.clearTimeout(flushing);
     };
   }, [client]);
 }

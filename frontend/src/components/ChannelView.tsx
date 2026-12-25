@@ -6,7 +6,7 @@ import { InviteDialog, LeaveDialog, MembersDialog, RenameDialog } from "./Channe
 import { Composer } from "./Composer";
 import { MessageItem } from "./MessageItem";
 import { Alert, Button, buttonVariants } from "./ui";
-import { api, errorMessage, type Channel, type Message } from "@/lib/api";
+import { api, errorMessage, type Channel, type ChannelSummary, type Message } from "@/lib/api";
 import { cn, formatDay } from "@/lib/utils";
 
 interface Page {
@@ -151,7 +151,13 @@ function useReadMark(channelId: number, latest: number) {
       if (latest <= sent.current || document.visibilityState !== "visible") return;
       sent.current = latest;
       api("POST", `/channels/${channelId}/read`, { message_id: latest })
-        .then(() => client.invalidateQueries({ queryKey: ["channels"] }))
+        .then(() =>
+          client.setQueryData<ChannelSummary[]>(["channels"], (channels) =>
+            channels?.map((channel) =>
+              channel.id === channelId ? { ...channel, unread: 0 } : channel,
+            ),
+          ),
+        )
         .catch(() => {
           sent.current = 0;
         });
