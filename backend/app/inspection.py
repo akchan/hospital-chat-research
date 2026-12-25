@@ -52,6 +52,10 @@ EXECUTABLE_SUFFIXES = {
 }  # fmt: skip
 MACRO_SUFFIXES = {".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".xlsb", ".pptm", ".potm", ".ppsm"}
 
+ZIP_SUFFIXES = {
+    ".zip", ".docx", ".dotx", ".xlsx", ".xltx", ".pptx", ".potx", ".ppsx", ".odt", ".ods", ".odp",
+}  # fmt: skip
+
 
 @dataclass(frozen=True)
 class Inspection:
@@ -62,15 +66,20 @@ class Inspection:
 def inspect(path: Path, name: str) -> Inspection:
     with path.open("rb") as file:
         head = file.read(16)
-    # Windowsは末尾の空白とドットを無視して開く
-    suffix = Path(name.lower().rstrip(". ")).suffix
+    suffix = _suffix(name)
     if head.startswith(EXECUTABLE_MAGIC) or suffix in EXECUTABLE_SUFFIXES:
         return Inspection(warning="executable")
     if suffix in MACRO_SUFFIXES:
         return Inspection(warning="macro")
-    if head.startswith(b"PK"):
+    # ZIPは先頭に別のデータがあっても開けるため、末尾の目録も見て判定する
+    if head.startswith(b"PK") or suffix in ZIP_SUFFIXES or zipfile.is_zipfile(path):
         return Inspection(warning=_zip_warning(path))
     return Inspection(preview_type=_image_type(path) or _audio_type(path, head))
+
+
+def _suffix(name: str) -> str:
+    """Windowsは末尾の空白とドットを無視して開くため、取り除いてから判定する。"""
+    return Path(name.lower().rstrip(". ")).suffix
 
 
 def _zip_warning(path: Path) -> str | None:
@@ -79,12 +88,15 @@ def _zip_warning(path: Path) -> str | None:
             entries = archive.infolist()
     except (zipfile.BadZipFile, ValueError, OSError, NotImplementedError):
         return "unscannable"
+    suffixes = {_suffix(entry.filename) for entry in entries}
     if any(entry.filename.lower().endswith("vbaproject.bin") for entry in entries):
         return "macro"
     if any(entry.flag_bits & 0x1 for entry in entries):
         return "unscannable"
-    if any(Path(entry.filename.lower()).suffix in EXECUTABLE_SUFFIXES for entry in entries):
+    if suffixes & EXECUTABLE_SUFFIXES:
         return "executable"
+    if suffixes & MACRO_SUFFIXES:
+        return "macro"
     return None
 
 
