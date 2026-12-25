@@ -7,9 +7,9 @@ import type { Me } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const TABS = [
+  { path: "tokens", label: "登録用トークン" },
   { path: "applications", label: "登録申請" },
   { path: "users", label: "ユーザ" },
-  { path: "tokens", label: "登録用トークン" },
   { path: "audit", label: "監査ログ" },
 ];
 
