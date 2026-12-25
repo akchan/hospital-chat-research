@@ -1,0 +1,13 @@
+# 負荷試験専用の環境。本体とは別のデータを使い、ホストのポートを使わない
+name: hospital-chat-load
+
+services:
+  nginx:
+    ports: !reset []
+  loadtest:
+    build: { context: ., dockerfile: loadtest/Dockerfile }
+    networks: [web]
+    volumes: ["db:/data/db", "keys:/keys", "files:/data/files"]
+    ulimits: { nofile: 16384 }
+    depends_on:
+      nginx: { condition: service_healthy }
