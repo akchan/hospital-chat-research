@@ -20,16 +20,15 @@ export function Composer({ channelId }: { channelId: number }) {
   const clientId = useRef(randomId());
 
   const post = useMutation({
-    mutationFn: () =>
-      api("POST", `/channels/${channelId}/messages`, {
-        body,
-        file_ids: files.map((file) => file.id),
-        client_id: clientId.current,
-      }),
-    onSuccess: async () => {
+    mutationFn: (sent: { body: string; file_ids: string[] }) =>
+      api("POST", `/channels/${channelId}/messages`, { ...sent, client_id: clientId.current }),
+    onSuccess: async (_, sent) => {
       clientId.current = randomId();
-      setBody("");
-      setFiles([]);
+      // 送信中に続けて入力した分は残す
+      setBody((current) =>
+        current.startsWith(sent.body) ? current.slice(sent.body.length) : current,
+      );
+      setFiles((current) => current.filter((file) => !sent.file_ids.includes(file.id)));
       setError(null);
       await client.invalidateQueries({ queryKey: ["messages", channelId] });
       await client.invalidateQueries({ queryKey: ["channels"] });
@@ -66,13 +65,16 @@ export function Composer({ channelId }: { channelId: number }) {
   };
 
   const ready = (body.trim() !== "" || files.length > 0) && !uploading && !post.isPending;
+  const submit = () => {
+    if (ready) post.mutate({ body, file_ids: files.map((file) => file.id) });
+  };
   return (
     <form
       aria-label="投稿"
       className={cn("border-t bg-surface p-3 sm:px-6", dragging && "bg-primary-soft")}
       onSubmit={(event) => {
         event.preventDefault();
-        if (ready) post.mutate();
+        submit();
       }}
       onDragOver={(event) => {
         event.preventDefault();
@@ -141,17 +143,21 @@ export function Composer({ channelId }: { channelId: number }) {
         <Textarea
           aria-label="メッセージ"
           placeholder="メッセージを入力"
-          title="Ctrl+Enterで送信"
+          title="Enterで送信、Shift+Enterで改行"
           rows={Math.min(8, Math.max(1, body.split("\n").length))}
           maxLength={4000}
           className="min-h-9 resize-none"
           value={body}
           onChange={(event) => setBody(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && ready) {
-              event.preventDefault();
-              post.mutate();
-            }
+            if (event.key !== "Enter" || event.shiftKey) return;
+            // 日本語の変換を確定するEnterでは送信しない。Safariは確定後に届くため、229でも判定する
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            // 画面のキーボードではShift+Enterを押せないため、Enterを改行のままにする
+            const touch = window.matchMedia("(pointer: coarse)").matches;
+            if (touch && !event.ctrlKey && !event.metaKey) return;
+            event.preventDefault();
+            submit();
           }}
         />
         <Button type="submit" size="icon" aria-label="送信" title="送信" disabled={!ready}>

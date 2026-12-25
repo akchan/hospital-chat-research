@@ -95,6 +95,45 @@ test.describe("一般ユーザ", () => {
     await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
   });
 
+  test("Enterで送信し、Shift+Enterと変換の確定では送信しない", async ({ page, browser }) => {
+    await createChannel(page, "入力の確認", []);
+    const input = page.getByRole("textbox", { name: "メッセージ" });
+    await input.pressSequentially("1行目");
+    await input.press("Shift+Enter");
+    await input.pressSequentially("2行目");
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      await input.dispatchEvent("keydown", { key: "Enter", ...composing });
+    }
+    await expect(input).toHaveValue("1行目\n2行目");
+
+    // 応答を待つ間に入力した分は、送信後も残る
+    await page.route("**/messages", async (route) => {
+      if (route.request().method() === "POST") await new Promise((done) => setTimeout(done, 500));
+      await route.continue();
+    });
+    await input.press("Enter");
+    await input.pressSequentially("続き");
+    await expect(page.getByRole("article")).toHaveText(/1行目\n2行目/, { useInnerText: true });
+    await expect(input).toHaveValue("続き");
+    await input.press("Enter");
+    await expect(page.getByRole("article")).toHaveCount(2);
+    await expect(input).toHaveValue("");
+
+    // 画面のキーボードではShift+Enterを押せないため、Enterは改行になる
+    const phone = await browser.newContext({
+      storageState: statePath("alice"),
+      hasTouch: true,
+      isMobile: true,
+    });
+    const touch = await phone.newPage();
+    await touch.goto(page.url());
+    const field = touch.getByRole("textbox", { name: "メッセージ" });
+    await field.pressSequentially("電話");
+    await field.press("Enter");
+    await expect(field).toHaveValue("電話\n");
+    await phone.close();
+  });
+
   test("スマートフォンの幅でも操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 700 });
     await createChannel(page, "スマホの確認", [loadAccount("bob").name]);
