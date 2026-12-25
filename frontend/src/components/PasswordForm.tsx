@@ -60,7 +60,7 @@ export function PasswordForm({ loginId, onDone }: { loginId: string; onDone?: ()
           />
         )}
       </Field>
-      <Field label="新しいパスワード（もう一度）">
+      <Field label="新しいパスワード（確認）">
         {(props) => (
           <Input
             {...props}

@@ -51,7 +51,7 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
   await test.step("管理者設定：パスワードを変更し、二要素認証を登録する", async () => {
     admin.password = newPassword();
     await adminPage.getByLabel("新しいパスワード", { exact: true }).fill(admin.password);
-    await adminPage.getByLabel("新しいパスワード（もう一度）").fill(admin.password);
+    await adminPage.getByLabel("新しいパスワード（確認）").fill(admin.password);
     await adminPage.getByRole("button", { name: "パスワードを変更" }).click();
     await enroll(adminPage, admin);
     await adminPage.screenshot({ path: "screenshots/01-admin.png" });

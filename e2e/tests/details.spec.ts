@@ -126,7 +126,7 @@ test("パスワードを変更すると、別の端末だけがログアウト�
   await page.getByLabel("現在のパスワード").fill(emi.password);
   const password = newPassword();
   await page.getByLabel("新しいパスワード", { exact: true }).fill(password);
-  await page.getByLabel("新しいパスワード（もう一度）").fill(password);
+  await page.getByLabel("新しいパスワード（確認）").fill(password);
   const reconnected = page.waitForResponse("**/api/events");
   await page.getByRole("button", { name: "パスワードを変更" }).click();
   await expect(another).toHaveURL(/\/login$/);

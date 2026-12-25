@@ -80,7 +80,7 @@ export async function register(page: Page, token: string, account: Account, depa
   await page.getByLabel("氏名").fill(account.name);
   await page.getByLabel("所属").fill(department);
   await page.getByLabel("パスワード", { exact: true }).fill(account.password);
-  await page.getByLabel("パスワード（もう一度）").fill(account.password);
+  await page.getByLabel("パスワード（確認）").fill(account.password);
   await page.getByRole("button", { name: "申請する" }).click();
   await expect(page.getByRole("heading", { name: "申請を受け付けました" })).toBeVisible();
 }

@@ -57,7 +57,7 @@ export function RegisterPage() {
             />
           )}
         </Field>
-        <Field label="職員番号" hint="ログインに使います。他の利用者には表示されません">
+        <Field label="職員番号">
           {(props) => (
             <Input
               {...props}
@@ -96,7 +96,7 @@ export function RegisterPage() {
             />
           )}
         </Field>
-        <Field label="パスワード（もう一度）">
+        <Field label="パスワード（確認）">
           {(props) => (
             <Input
               {...props}
