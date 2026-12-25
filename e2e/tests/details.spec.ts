@@ -82,6 +82,19 @@ test.describe("一般ユーザ", () => {
     expect((await page.request.get("/api/admin/users")).status()).toBe(403);
   });
 
+  test("相手を選ばずにチャンネルを作り、後から招待できる", async ({ page }) => {
+    await createChannel(page, "", []);
+    await expect(page.getByRole("heading", { name: "（参加者は自分だけ）" })).toBeVisible();
+    await send(page, "準備中です");
+    await page.getByRole("button", { name: "招待", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const { name } = loadAccount("bob");
+    await dialog.getByLabel("相手を検索").fill(name);
+    await dialog.getByRole("checkbox", { name }).check();
+    await dialog.getByRole("button", { name: "招待する" }).click();
+    await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  });
+
   test("スマートフォンの幅でも操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 700 });
     await createChannel(page, "スマホの確認", [loadAccount("bob").name]);
@@ -96,19 +109,6 @@ test.describe("一般ユーザ", () => {
   });
 });
 
-test("管理者による認証の復旧と監査ログ", async ({ browser }) => {
-  const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
-  const page = await newPage(browser);
-  const problems = [watch(admin), watch(page)];
-  const dan = newAccount("d0004", "伊達 四");
-
-  const tokens = await issueTokens(admin, 1);
-  await register(page, tokens[0] ?? "", dan, "事務部");
-  await approve(admin, [dan]);
-  await fillLogin(page, dan.loginId, dan.password);
-  await enroll(page, dan);
-
-  const manage = async () => {
 test("パスワードを変更すると、別の端末だけがログアウトされる", async ({ browser }) => {
   const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
   const [page, another] = [await newPage(browser), await newPage(browser)];
@@ -135,6 +135,19 @@ test("パスワードを変更すると、別の端末だけがログアウト�
   await expect(page.getByText("パスワードを変更しました")).toBeVisible();
 });
 
+test("管理者による認証の復旧と監査ログ", async ({ browser }) => {
+  const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
+  const page = await newPage(browser);
+  const problems = [watch(admin), watch(page)];
+  const dan = newAccount("d0004", "伊達 四");
+
+  const tokens = await issueTokens(admin, 1);
+  await register(page, tokens[0] ?? "", dan, "事務部");
+  await approve(admin, [dan]);
+  await fillLogin(page, dan.loginId, dan.password);
+  await enroll(page, dan);
+
+  const manage = async () => {
     await admin.goto("/admin/users");
     await admin.getByRole("button", { name: `${dan.name}（${dan.loginId}）を管理` }).click();
   };

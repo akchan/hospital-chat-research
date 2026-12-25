@@ -36,7 +36,7 @@ export function ChatPage() {
           {channels.isError && <Alert>{errorMessage(channels.error)}</Alert>}
           {channels.data?.length === 0 && (
             <p className="p-3 text-sm text-muted-foreground">
-              参加しているチャンネルはありません。「新規作成」から相手を選んで始めてください。
+              参加しているチャンネルはありません。「新規作成」から始めてください。
             </p>
           )}
           {channels.data?.map((channel) => (

@@ -166,11 +166,8 @@ def _title(names: list[str], count: int) -> str:
 @router.post("/channels", status_code=201)
 def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     name = optional_name(body.name)
-    others = set(body.member_ids) - {auth.user_id}
-    if not others:
-        raise HTTPException(400, "相手を1人以上選んでください")
     with ctx.db.write() as db:
-        users = approved_users(db, [auth.user_id, *others])
+        users = approved_users(db, [auth.user_id, *body.member_ids])
         channel = Channel(name=name, created_by=auth.user_id, created_at=ctx.now())
         db.add(channel)
         db.flush()
@@ -471,11 +468,11 @@ async def events(request: Request, ctx: Ctx, auth: Ready) -> StreamingResponse:
                     checked = time.monotonic()
                     if not await asyncio.to_thread(still_valid):
                         item = None
-                if item is RECONNECT:
-                    # 応答を終えると、ブラウザが自動で接続し直す
-                    return
                 if item is None:
                     yield 'data: {"type": "logout"}\n\n'
+                    return
+                if item is RECONNECT:
+                    # 応答を終えると、ブラウザが自動で接続し直す
                     return
                 yield chunk
         finally:

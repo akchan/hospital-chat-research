@@ -62,7 +62,7 @@ class PasswordBody(Body):
 
 class ChannelBody(Body):
     name: Annotated[str, Field(max_length=50)] = ""
-    member_ids: Annotated[list[int], Field(min_length=1, max_length=499)]
+    member_ids: Annotated[list[int], Field(max_length=499)] = []
 
 
 class RenameBody(Body):

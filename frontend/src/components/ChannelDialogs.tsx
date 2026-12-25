@@ -44,8 +44,11 @@ export function NewChannelDialog({ onClose }: { onClose: () => void }) {
           )}
         </Field>
         <UserPicker selected={selected} onChange={setSelected} />
+        <p className="text-xs text-muted-foreground">
+          誰も選ばずに作り、後から招待することもできます。
+        </p>
         {create.isError && <Alert>{errorMessage(create.error)}</Alert>}
-        <Button type="submit" disabled={selected.length === 0 || create.isPending}>
+        <Button type="submit" disabled={create.isPending}>
           作成する
         </Button>
       </form>

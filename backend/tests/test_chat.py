@@ -228,6 +228,23 @@ def test_rename_and_default_title(world: World, alice: Browser, bob: Browser) ->
     assert alice.patch(f"/api/channels/{channel}", json={"name": "a\u202eb"}).status_code == 400
 
 
+def test_channel_can_be_created_alone(world: World, alice: Browser, bob: Browser) -> None:
+    unnamed = world.channel(alice)
+    [summary] = alice.get("/api/channels").json()
+    assert (summary["title"], summary["member_count"]) == ("（参加者は自分だけ）", 1)
+    assert world.post(alice, unnamed, "招待より前").status_code == 201
+    assert bob.get("/api/channels").json() == []
+    assert bob.get(f"/api/channels/{unnamed}").status_code == 404
+    invited = alice.post(f"/api/channels/{unnamed}/invite", json={"user_ids": [bob.user_id]})
+    assert invited.json() == {"invited": 1}
+    assert alice.get("/api/channels").json()[0]["title"] == "職員bob"
+    assert "招待より前" not in [m["body"] for m in messages(bob, unnamed)]
+    # 自分を相手に指定しても、1人のチャンネルになるだけ
+    body = {"name": "準備用", "member_ids": [alice.user_id]}
+    named = alice.post("/api/channels", json=body).json()["id"]
+    assert len(alice.get(f"/api/channels/{named}").json()["members"]) == 1
+
+
 def test_only_active_users_can_be_invited(
     world: World, admin: Browser, alice: Browser, bob: Browser
 ) -> None:
