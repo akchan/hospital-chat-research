@@ -49,9 +49,10 @@ services:
       SYSLOG_PROTOCOL: ${SYSLOG_PROTOCOL:-tls}
       SYSLOG_CA_FILE: ${SYSLOG_CA_FILE:-}
 
+  # 定義ファイルを同梱したイメージなので、外部に接続できない場所でも初回から検査できる
   clamav:
     <<: *hardening
-    image: clamav/clamav:1.5.5_base-debian-unprivileged
+    image: clamav/clamav:1.5.5-debian-unprivileged
     command: ["clamd", "--config-file=/conf/clamd.conf"]
     mem_limit: 4g
     networks: [scan]
@@ -69,7 +70,7 @@ services:
 
   clamav-updater:
     <<: *hardening
-    image: clamav/clamav:1.5.5_base-debian-unprivileged
+    image: clamav/clamav:1.5.5-debian-unprivileged
     mem_limit: 2g
     command: ["freshclam", "--daemon", "--foreground", "--stdout", "--config-file=/conf/freshclam.conf"]
     networks: [update]
