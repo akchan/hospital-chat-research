@@ -35,7 +35,7 @@ export function FileList({ files }: { files: Attachment[] }) {
   return (
     <ul aria-label="添付ファイル" className="grid max-w-[min(100%,28rem)] gap-1.5">
       {files.map((file) => (
-        <li key={file.id} className="min-w-0 rounded-2xl bg-surface p-2.5 shadow-xs">
+        <li key={file.id} className="min-w-0 rounded-2xl border bg-surface p-2.5 shadow-xs">
           {file.preview === "image" && (
             <button
               type="button"

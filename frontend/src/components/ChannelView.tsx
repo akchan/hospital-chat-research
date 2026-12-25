@@ -87,7 +87,7 @@ export function ChannelView({ channelId }: { channelId: number }) {
             </Button>
           ))}
       </div>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto bg-chat px-3 py-4 sm:px-6">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
         {messages.isError && <Alert>{errorMessage(messages.error)}</Alert>}
         {messages.hasNextPage && (
           <div className="mb-4 text-center">

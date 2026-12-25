@@ -55,7 +55,7 @@ function Linkified({ text }: { text: string }) {
 /** 日付や入退室など、発言ではない行。 */
 export function SystemNote({ children }: { children: ReactNode }) {
   return (
-    <p className="mx-auto my-3 w-fit max-w-full rounded-full bg-foreground/10 px-3 py-0.5 text-center text-xs text-chat-meta">
+    <p className="mx-auto my-3 w-fit max-w-full rounded-full bg-muted px-3 py-0.5 text-center text-xs text-muted-foreground">
       {children}
     </p>
   );
@@ -69,7 +69,7 @@ function AuthorName({ author }: { author: Person }) {
       <button
         type="button"
         aria-describedby={id}
-        className="block max-w-full cursor-default truncate rounded text-xs text-chat-meta"
+        className="block max-w-full cursor-default truncate rounded text-xs text-muted-foreground"
       >
         {author.name}
       </button>
@@ -126,7 +126,7 @@ function UserMessage({
         <span
           aria-hidden
           className={cn(
-            "flex size-9 shrink-0 items-center justify-center rounded-full bg-surface text-sm font-semibold text-primary-hover select-none",
+            "flex size-9 shrink-0 items-center justify-center rounded-full bg-primary-soft text-sm font-semibold text-primary-hover select-none",
             continued && "invisible h-0",
           )}
         >
@@ -145,9 +145,11 @@ function UserMessage({
             {(message.deleted || message.body) && (
               <p
                 className={cn(
-                  "w-fit max-w-full rounded-2xl px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap shadow-xs",
-                  mine ? "rounded-tr-sm bg-bubble-mine" : "rounded-tl-sm bg-surface",
-                  message.deleted && "text-chat-meta italic",
+                  "w-fit max-w-full rounded-2xl border px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap shadow-xs",
+                  mine
+                    ? "rounded-tr-sm border-primary/25 bg-primary-soft"
+                    : "rounded-tl-sm bg-surface",
+                  message.deleted && "text-muted-foreground italic",
                 )}
               >
                 {message.deleted ? (
@@ -161,7 +163,7 @@ function UserMessage({
           </div>
           <div
             className={cn(
-              "flex shrink-0 flex-col text-[0.6875rem] leading-tight whitespace-nowrap text-chat-meta",
+              "flex shrink-0 flex-col text-[0.6875rem] leading-tight whitespace-nowrap text-muted-foreground",
               mine ? "items-end" : "items-start",
             )}
           >
@@ -200,7 +202,7 @@ function UserMessage({
 }
 
 const ACTION =
-  "rounded p-1 text-chat-meta opacity-60 group-hover:opacity-100 hover:bg-foreground/10 focus-visible:opacity-100";
+  "rounded p-1 text-muted-foreground opacity-70 group-hover:opacity-100 hover:bg-muted focus-visible:opacity-100";
 
 function Reactions({
   message,
