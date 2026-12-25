@@ -135,6 +135,31 @@ test.describe("一般ユーザ", () => {
     await phone.close();
   });
 
+  test("長い名前のファイルでも、時刻を吹き出しのすぐ横に表示する", async ({ page }) => {
+    await createChannel(page, "長い名前の確認", []);
+    await page.getByLabel("添付ファイル", { exact: true }).setInputFiles({
+      name: `${"長い名前の資料".repeat(12)}.txt`,
+      mimeType: "text/plain",
+      buffer: Buffer.from("memo"),
+    });
+    await expect(page.getByRole("button", { name: /を取り消す$/ })).toBeVisible();
+    await page.getByRole("button", { name: "送信" }).click();
+    const message = page.getByRole("article");
+    for (const width of [1280, 375]) {
+      await page.setViewportSize({ width, height: 700 });
+      const card = await message.getByRole("listitem").boundingBox();
+      const time = await message.getByRole("time").boundingBox();
+      if (!card || !time) throw new Error("表示されていません");
+      // 自分の投稿では、時刻が吹き出しの左に付く
+      const gap = card.x - (time.x + time.width);
+      expect(gap).toBeGreaterThanOrEqual(0);
+      expect(gap).toBeLessThan(12);
+      expect(card.x + card.width).toBeLessThanOrEqual(width);
+      expect(time.x).toBeGreaterThanOrEqual(0);
+    }
+    await page.screenshot({ path: "screenshots/12-long-name.png" });
+  });
+
   test("スマートフォンの幅でも操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 700 });
     await createChannel(page, "スマホの確認", [loadAccount("bob").name]);
