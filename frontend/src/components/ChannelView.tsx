@@ -161,7 +161,7 @@ function useReadMark(channelId: number, latest: number) {
         .then(() =>
           client.setQueryData<ChannelSummary[]>(["channels"], (channels) =>
             channels?.map((channel) =>
-              channel.id === channelId ? { ...channel, unread: 0 } : channel,
+              channel.id === channelId ? { ...channel, unread: 0, is_new: false } : channel,
             ),
           ),
         )

@@ -164,6 +164,20 @@ test.describe("一般ユーザ", () => {
     await page.screenshot({ path: "screenshots/12-long-name.png" });
   });
 
+  test("招待されたチャンネルには、開くまで印が付く", async ({ page, browser }) => {
+    const other = await (await browser.newContext({ storageState: statePath("bob") })).newPage();
+    await other.goto("/");
+    await createChannel(page, "印の確認", [loadAccount("bob").name]);
+    const link = other.getByRole("link", { name: "印の確認" });
+    await expect(link).toContainText("新しい招待");
+    await other.screenshot({ path: "screenshots/13-new-channel.png" });
+    await link.click();
+    await expect(link).not.toContainText("新しい招待");
+    await other.goto("/");
+    await expect(link).toBeVisible();
+    await expect(link).not.toContainText("新しい招待");
+  });
+
   test("スマートフォンの幅でも操作できる", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 700 });
     await createChannel(page, "スマホの確認", [loadAccount("bob").name]);

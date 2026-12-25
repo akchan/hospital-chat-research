@@ -48,9 +48,17 @@ export function ChatPage({ me }: { me: Me }) {
                 )
               }
             >
-              <span className="flex items-baseline gap-2">
+              <span className="flex items-center gap-2">
+                {channel.is_new && (
+                  <span className="size-2 shrink-0 rounded-full bg-primary" title="新しい招待">
+                    <span className="sr-only">新しい招待</span>
+                  </span>
+                )}
                 <span
-                  className={cn("flex-1 truncate text-sm", channel.unread > 0 && "font-semibold")}
+                  className={cn(
+                    "flex-1 truncate text-sm",
+                    (channel.unread > 0 || channel.is_new) && "font-semibold",
+                  )}
                 >
                   {channel.title}
                 </span>

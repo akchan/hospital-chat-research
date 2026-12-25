@@ -159,6 +159,24 @@ def test_message_limits(world: World, alice: Browser, bob: Browser) -> None:
     assert world.post(alice, channel, "  \n ").status_code == 400
 
 
+def test_channel_is_new_until_opened(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    url = f"/api/channels/{channel}"
+
+    def is_new() -> bool:
+        return bob.get("/api/channels").json()[0]["is_new"]
+
+    assert is_new()
+    bob.post(f"{url}/read", json={"message_id": messages(bob, channel)[0]["id"]})
+    assert not is_new()
+    world.post(alice, channel, "続き")
+    assert not is_new()
+    # 退出した後に招待し直されると、もう一度印を付ける
+    bob.post(f"{url}/leave")
+    alice.post(f"{url}/invite", json={"user_ids": [bob.user_id]})
+    assert is_new()
+
+
 def test_read_count_and_unread(world: World, alice: Browser, bob: Browser) -> None:
     channel = world.channel(alice, bob)
     message = world.post(alice, channel, "読んで").json()["id"]

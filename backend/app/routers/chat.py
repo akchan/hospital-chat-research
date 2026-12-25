@@ -160,9 +160,11 @@ def list_channels(ctx: Ctx, auth: Ready) -> list[dict[str, Any]]:
             "title": channel.name or _title(names.get(channel.id, []), counts[channel.id]),
             "member_count": counts[channel.id],
             "unread": unread.get(channel.id, 0),
+            # 招待されてから、まだ1度も開いていない
+            "is_new": member.last_read_id == 0,
             "last_at": latest[channel.id].isoformat(),
         }
-        for channel, _ in rows
+        for channel, member in rows
     ]
     return sorted(result, key=lambda item: str(item["last_at"]), reverse=True)
 

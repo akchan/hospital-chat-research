@@ -77,6 +77,7 @@ export interface ChannelSummary {
   title: string;
   member_count: number;
   unread: number;
+  is_new: boolean;
   last_at: string;
 }
 
