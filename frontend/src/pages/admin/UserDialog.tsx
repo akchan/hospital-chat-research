@@ -17,6 +17,7 @@ interface Action {
   /** 自分に対して行うと、ログインし直しが必要になる */
   endsSession?: boolean;
   destructive?: boolean;
+  disabled?: boolean;
   done: string;
 }
 
@@ -26,7 +27,7 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
       key: "suspend",
       label: "利用を停止",
       title: "利用を停止しますか",
-      text: "すべての端末からログアウトされ、再開するまでログインできません。参加中のチャンネルと投稿は残ります。",
+      text: "すべての端末からログアウトされ、再開するまでログインできません。参加中のすべてのチャンネルからも退出します。投稿は残ります。",
       path: "suspend",
       endsSession: true,
       destructive: true,
@@ -36,7 +37,7 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
       key: "resume",
       label: "利用を再開",
       title: "利用を再開しますか",
-      text: "以前と同じパスワードと二要素認証でログインできるようになります。",
+      text: "以前と同じパスワードと二要素認証でログインできるようになります。チャンネルには戻らないため、各チャンネルの参加者からの招待が必要です。",
       path: "resume",
       done: "利用を再開しました",
     },
@@ -46,6 +47,7 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
       title: "全チャンネルから退出させますか",
       text: `参加中の${channels ?? "すべての"}チャンネルから退出させます。もう一度参加するには、各チャンネルの参加者からの招待が必要です。`,
       path: "leave-all",
+      disabled: channels === 0,
       destructive: true,
       done: "全チャンネルから退出させました",
     },
@@ -55,6 +57,8 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
       title: "全端末からログアウトさせますか",
       text: "端末の紛失などで、ログイン中の端末を使えなくします。",
       path: "logout-all",
+      // 停止した時点で、すべての端末からログアウトしている
+      disabled: user.status === "suspended",
       endsSession: true,
       done: "全端末からログアウトさせました",
     },
@@ -227,6 +231,7 @@ export function UserDialog({
             <Button
               key={item.key}
               variant="outline"
+              disabled={item.disabled}
               className={item.destructive ? "text-destructive" : undefined}
               onClick={() => {
                 run.reset();

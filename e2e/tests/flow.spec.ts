@@ -206,7 +206,10 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
     await adminPage.getByRole("button", { name: "利用を停止" }).click();
     await adminPage.getByRole("button", { name: "利用を停止" }).click();
     await expect(adminPage.getByText("利用を停止しました")).toBeVisible();
+    await expect(adminPage.getByRole("button", { name: "全端末からログアウト" })).toBeDisabled();
+    await expect(adminPage.getByRole("button", { name: "全チャンネルから退出" })).toBeDisabled();
     await adminPage.screenshot({ path: "screenshots/05-suspended.png" });
+    await expect(alicePage.getByText(`${carol.name}さんが退出しました`)).toBeVisible();
 
     await expect(carolPage).toHaveURL(/\/login$/);
     await expect(carolPage.getByRole("button", { name: "ログイン", exact: true })).toBeVisible();

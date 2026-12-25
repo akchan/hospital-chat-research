@@ -7,11 +7,11 @@ from urllib.parse import quote
 
 import pytest
 from conftest import MEMBER, Browser, World
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app import maintenance, views
-from app.models import ChannelView
+from app.models import Channel, ChannelView, User
 
 ALICE, CAROL = "alice", "carol"
 
@@ -323,13 +323,15 @@ def test_owner_is_handed_over_automatically(
     alice.post(f"{url}/leave")
     assert owner(bob, channel) == carol.user_id
 
-    # 停止された場合も引き継ぎ、再開しても元には戻さない
+    # 停止すると退出し、管理者も引き継ぐ。再開しても、招待されるまで参加しない
     account = f"/api/admin/users/{carol.user_id}"
     admin.post(f"{account}/suspend")
     assert owner(bob, channel) == bob.user_id
     admin.post(f"{account}/resume")
-    world.login(carol, CAROL)
     assert owner(bob, channel) == bob.user_id
+    members = bob.get(url).json()["members"]
+    assert [user["id"] for user in members] == [bob.user_id]
+    bob.post(f"{url}/invite", json={"user_ids": [carol.user_id]})
     response = bob.post(f"{url}/owner", json={"user_id": carol.user_id})
     assert response.status_code == 200
 
@@ -343,8 +345,11 @@ def test_channel_without_active_members_gets_owner_on_resume(
     world: World, admin: Browser, alice: Browser, bob: Browser
 ) -> None:
     channel = world.channel(alice, bob)
-    for user in [alice, bob]:
-        admin.post(f"/api/admin/users/{user.user_id}/suspend")
+    # 停止しても退出しない、前のバージョンで停止した状態
+    with world.ctx.db.write() as db:
+        ids = [alice.user_id, bob.user_id]
+        db.execute(update(User).where(User.id.in_(ids)).values(status="suspended"))
+        db.execute(update(Channel).values(owner_id=bob.user_id))
     admin.post(f"/api/admin/users/{alice.user_id}/resume")
     fresh = world.browser()
     world.login(fresh, ALICE)

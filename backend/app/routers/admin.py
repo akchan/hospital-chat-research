@@ -305,9 +305,10 @@ def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
         _keep_one_admin(db, user)
         user.status = "suspended"
         end_sessions(db, user.id)
-        channels.update(ensure_owners(ctx, db, user.id, auth))
+        channels.update(_leave_channels(ctx, db, auth, user.id))
 
     channels: dict[int, list[int]] = {}
+    views.flush(ctx)
     _change(ctx, auth, user_id, "user.suspended", apply)
     ctx.hub.close(user_id=user_id)
     for channel_id, user_ids in channels.items():
@@ -319,6 +320,7 @@ def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 def resume(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.status = "approved"
+        # 停止時に退出させる前のバージョンで停止した人は、参加したままになっている
         channels.update(ensure_owners(ctx, db, user.id, auth))
 
     channels: dict[int, list[int]] = {}
@@ -409,29 +411,35 @@ def channel_count(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
 
 @router.post("/users/{user_id}/leave-all")
 def leave_all(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
-    targets: dict[int, list[int]] = {}
     views.flush(ctx)
     with ctx.db.write() as db:
         user = db.get(User, user_id)
         if user is None or user.status not in {"approved", "suspended"}:
             raise HTTPException(404, "ユーザが見つかりません")
-        active = Membership.user_id == user_id, Membership.left_at.is_(None)
-        for member in list(db.scalars(select(Membership).where(*active))):
-            leave(ctx, db, member, auth)
-            views.close(ctx, db, user_id, member.channel_id)
-            targets[member.channel_id] = [*member_ids(db, member.channel_id), user_id]
-        audit.record(
-            db,
-            ctx.now(),
-            "user.left_all",
-            actor_id=auth.user_id,
-            ip=auth.ip,
-            target=f"user:{user_id}",
-            channels=sorted(targets),
-        )
+        targets = _leave_channels(ctx, db, auth, user_id)
     for channel_id, user_ids in targets.items():
         notify(ctx, user_ids, channel_id)
     return {"count": len(targets)}
+
+
+def _leave_channels(ctx: Context, db: Session, auth: Auth, user_id: int) -> dict[int, list[int]]:
+    """参加中の全チャンネルから退出させ、チャンネルごとの通知先を返す。"""
+    targets: dict[int, list[int]] = {}
+    active = Membership.user_id == user_id, Membership.left_at.is_(None)
+    for member in list(db.scalars(select(Membership).where(*active))):
+        leave(ctx, db, member, auth)
+        views.close(ctx, db, user_id, member.channel_id)
+        targets[member.channel_id] = [*member_ids(db, member.channel_id), user_id]
+    audit.record(
+        db,
+        ctx.now(),
+        "user.left_all",
+        actor_id=auth.user_id,
+        ip=auth.ip,
+        target=f"user:{user_id}",
+        channels=sorted(targets),
+    )
+    return targets
 
 
 # ---- 監査ログ ----

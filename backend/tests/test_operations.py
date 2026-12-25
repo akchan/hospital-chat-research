@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from conftest import MEMBER, FakeClock, FakeScanner, World
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app import backup, cli, testdata
 from app.main import create_app
@@ -37,7 +37,7 @@ def test_backup_and_restore(world: World) -> None:
     differences = backup.restore(settings, name, world.ctx.now())
     assert differences == [
         "admin: 1チャンネルで見られる範囲が広がる",
-        "n0001: 状態 suspended → approved",
+        "n0001: 状態 suspended → approved、1チャンネルで見られる範囲が広がる",
     ]
 
     app = create_app(settings, clock=FakeClock(), scanner=FakeScanner(), background=False)
@@ -96,8 +96,11 @@ def test_recovered_admin_takes_over_channels(world: World) -> None:
     member, second = world.member(admin, MEMBER), world.member(admin, "n0002")
     admin.post(f"/api/admin/users/{second.user_id}/admin", json={"is_admin": True})
     channel = world.channel(second, member)
-    for user in [second, member]:
-        admin.post(f"/api/admin/users/{user.user_id}/suspend")
+    # 停止しても退出しない、前のバージョンで停止した状態
+    with world.ctx.db.write() as db:
+        ids = [member.user_id, second.user_id]
+        db.execute(update(User).where(User.id.in_(ids)).values(status="suspended"))
+        db.execute(update(Channel).values(owner_id=member.user_id))
     cli.recover_admin(world.ctx, "n0002")
     with world.ctx.db.read() as db:
         assert db.get_one(Channel, channel).owner_id == second.user_id
