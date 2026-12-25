@@ -1,0 +1,91 @@
+name: hospital-chat
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: 20m, max-file: "5" }
+
+services:
+  nginx:
+    <<: *hardening
+    build: { context: ., dockerfile: nginx/Dockerfile }
+    ports: ["${HTTP_PORT:-8080}:8080"]
+    networks: [web]
+    depends_on:
+      api: { condition: service_healthy }
+    tmpfs: ["/tmp:uid=101,gid=101,mode=0700"]
+    volumes: ["files:/files:ro"]
+
+  api:
+    <<: *hardening
+    build: { context: ., dockerfile: backend/Dockerfile }
+    networks: [web, scan]
+    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700"]
+    volumes:
+      - db:/data/db
+      - files:/data/files
+      - keys:/keys
+      - backups:/backups
+    environment:
+      INITIAL_ADMIN_ID: ${INITIAL_ADMIN_ID:-admin}
+      TOTP_REQUIRED: ${TOTP_REQUIRED:-true}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      IP_FAILURE_LIMIT: ${IP_FAILURE_LIMIT:-50}
+      REGISTRATION_TOKEN_DAYS: ${REGISTRATION_TOKEN_DAYS:-14}
+      MIN_FREE_MB: ${MIN_FREE_MB:-5120}
+      BULK_DOWNLOAD_LIMIT: ${BULK_DOWNLOAD_LIMIT:-30}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+      CLAMAV_HOST: clamav
+      SYSLOG_HOST: ${SYSLOG_HOST:-}
+      SYSLOG_PORT: ${SYSLOG_PORT:-6514}
+      SYSLOG_PROTOCOL: ${SYSLOG_PROTOCOL:-tls}
+      SYSLOG_CA_FILE: ${SYSLOG_CA_FILE:-}
+
+  clamav:
+    <<: *hardening
+    image: clamav/clamav:1.5.5_base-debian-unprivileged
+    command: ["clamd", "--config-file=/conf/clamd.conf"]
+    networks: [scan]
+    depends_on:
+      clamav-updater: { condition: service_healthy }
+    tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700,size=1g", "/run/clamav:uid=1000,gid=1000,mode=0700"]
+    volumes:
+      - clamav_db:/var/lib/clamav:ro
+      - ./clamav/clamd.conf:/conf/clamd.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "echo PING | nc -w 5 127.0.0.1 3310 | grep -q PONG"]
+      interval: 15s
+      timeout: 10s
+      start_period: 180s
+
+  clamav-updater:
+    <<: *hardening
+    image: clamav/clamav:1.5.5_base-debian-unprivileged
+    command: ["freshclam", "--daemon", "--foreground", "--stdout", "--config-file=/conf/freshclam.conf"]
+    networks: [update]
+    tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700", "/run/clamav:uid=1000,gid=1000,mode=0700"]
+    volumes:
+      - clamav_db:/var/lib/clamav
+      - ./clamav/freshclam.conf:/conf/freshclam.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "ls /var/lib/clamav/main.c?d /var/lib/clamav/daily.c?d"]
+      interval: 10s
+      timeout: 5s
+      start_period: 600s
+
+networks:
+  web:
+  # 検査用のコンテナは外部に接続できない
+  scan: { internal: true }
+  update:
+
+volumes:
+  db:
+  files:
+  keys:
+  backups:
+  clamav_db:

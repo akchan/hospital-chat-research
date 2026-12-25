@@ -1,0 +1,10 @@
+**/node_modules
+**/dist
+**/__pycache__
+**/.venv
+**/.*_cache
+**/*.sqlite3*
+.git
+.env
+docs
+e2e
