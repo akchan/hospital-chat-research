@@ -1,0 +1,7 @@
+name: hospital-chat-checks
+
+services:
+  backend:
+    build: { context: ., dockerfile: checks/Dockerfile, target: backend }
+  frontend:
+    build: { context: ., dockerfile: checks/Dockerfile, target: frontend }

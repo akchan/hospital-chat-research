@@ -31,3 +31,6 @@ session-logs/
 # E2Eテストの出力
 e2e/screenshots/
 test-results-state/
+
+# scripts/sbom.sh の出力
+sbom/

@@ -4,12 +4,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-root=$(pwd)
-# macOSでは、濁点を含むパスの表記の違いが原因でビルドが拒否されることがあるため、表記をそろえる
-[ "$(uname)" != Darwin ] || root=$(printf '%s' "$root" | iconv -f UTF-8-MAC -t UTF-8)
-
 compose() {
-    docker compose --project-directory "$root" -f compose.yaml -f e2e/compose.yaml "$@"
+    scripts/compose.sh -f compose.yaml -f e2e/compose.yaml "$@"
 }
 
 reset() {
