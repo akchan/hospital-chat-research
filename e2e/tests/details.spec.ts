@@ -120,7 +120,7 @@ test.describe("一般ユーザ", () => {
     await expect(page.getByRole("article")).toHaveCount(2);
     await expect(input).toHaveValue("");
 
-    // 画面のキーボードではShift+Enterを押せないため、Enterは改行になる
+    // タッチ操作の端末でも、同じキーで操作できる
     const phone = await browser.newContext({
       storageState: statePath("alice"),
       hasTouch: true,
@@ -130,8 +130,12 @@ test.describe("一般ユーザ", () => {
     await touch.goto(page.url());
     const field = touch.getByRole("textbox", { name: "メッセージ" });
     await field.pressSequentially("電話");
-    await field.press("Enter");
+    await field.press("Shift+Enter");
     await expect(field).toHaveValue("電話\n");
+    await field.pressSequentially("から");
+    await field.press("Enter");
+    await expect(touch.getByRole("article")).toHaveCount(3);
+    await expect(field).toHaveValue("");
     await phone.close();
   });
 

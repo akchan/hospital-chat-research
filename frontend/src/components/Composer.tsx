@@ -144,6 +144,7 @@ export function Composer({ channelId }: { channelId: number }) {
           aria-label="メッセージ"
           placeholder="メッセージを入力"
           title="Enterで送信、Shift+Enterで改行"
+          enterKeyHint="send"
           rows={Math.min(8, Math.max(1, body.split("\n").length))}
           maxLength={4000}
           className="min-h-9 resize-none"
@@ -153,9 +154,6 @@ export function Composer({ channelId }: { channelId: number }) {
             if (event.key !== "Enter" || event.shiftKey) return;
             // 日本語の変換を確定するEnterでは送信しない。Safariは確定後に届くため、229でも判定する
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            // 画面のキーボードではShift+Enterを押せないため、Enterを改行のままにする
-            const touch = window.matchMedia("(pointer: coarse)").matches;
-            if (touch && !event.ctrlKey && !event.metaKey) return;
             event.preventDefault();
             submit();
           }}
