@@ -4,13 +4,14 @@ import { useState } from "react";
 import { NavLink, useParams } from "react-router";
 import { NewChannelDialog } from "@/components/ChannelDialogs";
 import { ChannelView } from "@/components/ChannelView";
-import { Alert, Button } from "@/components/ui";
-import { api, errorMessage, type ChannelSummary } from "@/lib/api";
+import { Alert } from "@/components/ui";
+import { api, errorMessage, type ChannelSummary, type Me } from "@/lib/api";
+import { Brand, UserBar } from "@/pages/Layout";
 import { cn, formatDay, formatTime } from "@/lib/utils";
 
 const isToday = (value: string) => new Date(value).toDateString() === new Date().toDateString();
 
-export function ChatPage() {
+export function ChatPage({ me }: { me: Me }) {
   const { id } = useParams();
   const channelId = id && /^\d+$/.test(id) ? Number(id) : null;
   const [creating, setCreating] = useState(false);
@@ -19,19 +20,16 @@ export function ChatPage() {
     queryFn: () => api<ChannelSummary[]>("GET", "/channels"),
   });
   return (
-    <div className="flex h-full">
+    <div className="flex min-h-0 flex-1">
       <aside
         className={cn(
           "w-full flex-col border-r bg-surface sm:flex sm:w-72 lg:w-80",
           channelId === null ? "flex" : "hidden",
         )}
       >
-        <div className="flex items-center justify-between border-b px-4 py-2.5">
-          <h1 className="text-sm font-semibold">チャンネル</h1>
-          <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
-            <Plus /> 新規作成
-          </Button>
-        </div>
+        <h1 className="flex h-13 shrink-0 items-center border-b px-4">
+          <Brand />
+        </h1>
         <nav aria-label="チャンネル一覧" className="min-h-0 flex-1 overflow-y-auto p-2">
           {channels.isError && <Alert>{errorMessage(channels.error)}</Alert>}
           {channels.data?.length === 0 && (
@@ -75,7 +73,15 @@ export function ChatPage() {
               </span>
             </NavLink>
           ))}
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 rounded-md px-3 py-2.5 text-sm text-primary-hover hover:bg-muted"
+            onClick={() => setCreating(true)}
+          >
+            <Plus className="size-4" aria-hidden /> 新規作成
+          </button>
         </nav>
+        <UserBar me={me} />
       </aside>
       <main className={cn("min-w-0 flex-1", channelId === null && "hidden sm:block")}>
         {channelId === null ? (

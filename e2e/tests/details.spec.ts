@@ -10,6 +10,7 @@ import {
   newAccount,
   newPage,
   newPassword,
+  openAccount,
   register,
   send,
   statePath,
@@ -77,7 +78,7 @@ test.describe("一般ユーザ", () => {
 
   test("一般ユーザは管理画面を開けない", async ({ page }) => {
     await page.goto("/admin/users");
-    await expect(page.getByRole("heading", { name: "チャンネル", exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "チャンネル一覧" })).toBeVisible();
     await expect(page.getByRole("link", { name: "管理" })).toHaveCount(0);
     expect((await page.request.get("/api/admin/users")).status()).toBe(403);
   });
@@ -145,6 +146,7 @@ test.describe("一般ユーザ", () => {
     expect(overflow).toBeLessThanOrEqual(0);
     await page.getByRole("link", { name: "一覧に戻る" }).click();
     await expect(page.getByRole("button", { name: "新規作成" })).toBeVisible();
+    await page.screenshot({ path: "screenshots/11-mobile-list.png" });
   });
 });
 
@@ -202,7 +204,7 @@ test("パスワードを変更すると、別の端末だけがログアウト�
   await enroll(page, emi);
   await login(another, emi);
 
-  await page.goto("/account");
+  await openAccount(page);
   // パスワードマネージャーが、職員番号と新しいパスワードを組み合わせるための欄
   await expect(page.locator('input[autocomplete="username"]')).toHaveValue(emi.loginId);
   await page.getByLabel("現在のパスワード").fill(emi.password);
@@ -213,8 +215,10 @@ test("パスワードを変更すると、別の端末だけがログアウト�
   await page.getByRole("button", { name: "パスワードを変更" }).click();
   await expect(another).toHaveURL(/\/login$/);
   expect((await reconnected).status()).toBe(200);
-  await expect(page).toHaveURL(/\/account$/);
   await expect(page.getByText("パスワードを変更しました")).toBeVisible();
+  await page.screenshot({ path: "screenshots/10-account.png" });
+  await page.getByRole("button", { name: "閉じる" }).click();
+  await expect(page.getByRole("navigation", { name: "チャンネル一覧" })).toBeVisible();
 });
 
 test("管理者による認証の復旧と監査ログ", async ({ browser }) => {
@@ -237,7 +241,7 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
   await test.step("全端末からログアウトすると、別の端末も使えなくなる", async () => {
     const another = await newPage(browser);
     await login(another, dan);
-    await another.goto("/account");
+    await openAccount(another);
     await another.getByRole("button", { name: "すべての端末からログアウト" }).click();
     await another.getByRole("button", { name: "ログアウトする" }).click();
     await expect(another).toHaveURL(/\/login$/);

@@ -3,9 +3,8 @@ import { Navigate, Route, Routes } from "react-router";
 import { Alert } from "@/components/ui";
 import { errorMessage } from "@/lib/api";
 import { useMe } from "@/lib/session";
-import { AccountPage } from "@/pages/Account";
 import { ChatPage } from "@/pages/Chat";
-import { Layout } from "@/pages/Layout";
+import { Layout, MenuBar } from "@/pages/Layout";
 import { LoginPage } from "@/pages/Login";
 import { RegisterPage } from "@/pages/Register";
 
@@ -35,11 +34,20 @@ export function App() {
   return (
     <Suspense fallback={<Loading />}>
       <Routes>
-        <Route element={<Layout me={me.data} />}>
-          <Route path="/" element={<ChatPage />} />
-          <Route path="/channels/:id" element={<ChatPage />} />
-          <Route path="/account" element={<AccountPage me={me.data} />} />
-          {me.data.is_admin && <Route path="/admin/*" element={<AdminPage me={me.data} />} />}
+        <Route element={<Layout />}>
+          <Route path="/" element={<ChatPage me={me.data} />} />
+          <Route path="/channels/:id" element={<ChatPage me={me.data} />} />
+          {me.data.is_admin && (
+            <Route
+              path="/admin/*"
+              element={
+                <>
+                  <MenuBar me={me.data} />
+                  <AdminPage me={me.data} />
+                </>
+              }
+            />
+          )}
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

@@ -51,14 +51,18 @@ export async function enroll(page: Page, account: Account) {
   account.secret = await page.getByLabel("手入力用のキー").innerText();
   await page.getByLabel("6桁のコード").fill(await nextCode(account));
   await page.getByRole("button", { name: "登録して始める" }).click();
-  await expect(page.getByRole("heading", { name: "チャンネル", exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "チャンネル一覧" })).toBeVisible();
 }
 
 export async function login(page: Page, account: Account) {
   await fillLogin(page, account.loginId, account.password);
   await page.getByLabel("6桁のコード").fill(await nextCode(account));
   await page.getByRole("button", { name: "確認" }).click();
-  await expect(page.getByRole("heading", { name: "チャンネル", exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "チャンネル一覧" })).toBeVisible();
+}
+
+export async function openAccount(page: Page) {
+  await page.getByRole("button", { name: "アカウント" }).click();
 }
 
 export async function issueTokens(admin: Page, count: number): Promise<string[]> {

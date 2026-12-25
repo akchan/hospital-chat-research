@@ -15,7 +15,7 @@ const TABS = [
 
 export default function AdminPage({ me }: { me: Me }) {
   return (
-    <main className="h-full overflow-y-auto">
+    <main className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto grid max-w-6xl gap-5 p-4 sm:p-8">
         <h1 className="text-xl font-semibold">管理</h1>
         <nav aria-label="管理メニュー" className="flex gap-1 overflow-x-auto border-b">
