@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans:
+    "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif;
+  --color-background: #f6f8f8;
+  --color-surface: #ffffff;
+  --color-foreground: #1b2b2a;
+  --color-muted: #eaf0ef;
+  --color-muted-foreground: #566a68;
+  --color-border: #d3dddb;
+  --color-primary: #0f766e;
+  --color-primary-hover: #0b5e58;
+  --color-primary-soft: #e0f2ef;
+  --color-destructive: #b42318;
+  --color-destructive-soft: #fdecea;
+  --color-warning: #8a4b00;
+  --color-warning-soft: #fff4e0;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background: var(--color-background);
+    color: var(--color-foreground);
+    line-height: 1.6;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+
+  dialog {
+    margin: auto;
+  }
+
+  dialog::backdrop {
+    background: rgb(15 30 29 / 45%);
+  }
+}
