@@ -84,6 +84,7 @@ export interface Channel {
   id: number;
   name: string | null;
   title: string;
+  owner_id: number | null;
   members: Person[];
 }
 
@@ -99,7 +100,7 @@ export type ReactionKind = "like" | "heart" | "eyes" | "pray" | "tada";
 
 export interface Message {
   id: number;
-  kind: "user" | "created" | "invited" | "left" | "renamed";
+  kind: "user" | "created" | "invited" | "left" | "removed" | "owner" | "renamed";
   author: Person;
   target: Person | null;
   body: string;

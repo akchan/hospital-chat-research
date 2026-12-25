@@ -22,6 +22,10 @@ function systemText({ kind, author, target, body }: Message) {
       return `${author.name}さんが${target?.name ?? ""}さんを招待しました`;
     case "left":
       return `${author.name}さんが退出しました`;
+    case "removed":
+      return `${author.name}さんが${target?.name ?? ""}さんを退出させました`;
+    case "owner":
+      return `${target?.name ?? ""}さんがチャンネル管理者になりました`;
     default:
       return body
         ? `${author.name}さんがチャンネル名を「${body}」に変更しました`

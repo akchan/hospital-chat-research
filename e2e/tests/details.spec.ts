@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import {
   approve,
   createChannel,
@@ -107,6 +107,49 @@ test.describe("一般ユーザ", () => {
     await page.getByRole("link", { name: "一覧に戻る" }).click();
     await expect(page.getByRole("button", { name: "新規作成" })).toBeVisible();
   });
+});
+
+test("チャンネル管理者は、メンバーを退出させ、管理者を引き継げる", async ({ browser }) => {
+  const open = async (name: string) =>
+    (await browser.newContext({ storageState: statePath(name) })).newPage();
+  const [page, other] = [await open("alice"), await open("bob")];
+  const [alice, bob] = [loadAccount("alice"), loadAccount("bob")];
+  const members = (target: Page) => target.getByRole("button", { name: "参加者" }).click();
+  await createChannel(page, "管理者の確認", [bob.name]);
+  await other.goto(page.url());
+
+  // 管理者でない人には、操作のボタンが出ない
+  await members(other);
+  const list = other.getByRole("list", { name: "参加者" });
+  await expect(list.getByRole("listitem").filter({ hasText: alice.name })).toContainText(
+    "チャンネル管理者",
+  );
+  await expect(list.getByRole("button")).toHaveCount(0);
+
+  await members(page);
+  await page.screenshot({ path: "screenshots/09-members.png" });
+  await page.getByRole("button", { name: `${bob.name}を退出させる` }).click();
+  await page.getByRole("button", { name: "退出させる", exact: true }).click();
+  await expect(other.getByRole("alert")).toContainText("見る権限がありません");
+  await page.getByRole("button", { name: "閉じる" }).click();
+  await expect(page.getByText(`${alice.name}さんが${bob.name}さんを退出させました`)).toBeVisible();
+
+  // 自動で選ばれるのは、先に招待した人になる
+  for (const name of [loadAccount("admin").name, bob.name]) {
+    await page.getByRole("button", { name: "招待", exact: true }).click();
+    await page.getByLabel("相手を検索").fill(name);
+    await page.getByRole("checkbox", { name }).check();
+    await page.getByRole("button", { name: "招待する" }).click();
+    await expect(page.getByRole("dialog")).toBeHidden();
+  }
+  // 退出させられた画面は、招待し直されると元に戻る。開いていた参加者一覧は表示しない
+  await expect(other.getByRole("heading", { name: "管理者の確認" })).toBeVisible();
+  await expect(other.getByRole("dialog")).toBeHidden();
+  await page.getByRole("button", { name: "退出", exact: true }).click();
+  await page.getByLabel("次のチャンネル管理者").selectOption({ label: `${bob.name}（薬剤部）` });
+  await page.getByRole("button", { name: "退出する" }).click();
+  await other.reload();
+  await expect(other.getByText(`${bob.name}さんがチャンネル管理者になりました`)).toBeVisible();
 });
 
 test("パスワードを変更すると、別の端末だけがログアウトされる", async ({ browser }) => {

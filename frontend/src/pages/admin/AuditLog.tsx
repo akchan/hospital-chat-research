@@ -16,6 +16,8 @@ const ACTIONS: Record<string, string> = {
   "channel.created": "チャンネルを作成",
   "channel.invited": "チャンネルに招待",
   "channel.left": "チャンネルから退出",
+  "channel.owner_changed": "チャンネル管理者を変更",
+  "channel.removed": "メンバーを退出させる",
   "channel.renamed": "チャンネル名を変更",
   "channel.viewed": "チャンネルを閲覧",
   "file.bulk_download": "大量のダウンロード",
