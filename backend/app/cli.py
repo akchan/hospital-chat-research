@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(str(error))
         print("復元しました。全員のログインを解除し、登録用トークンをすべて失効させました")
         if differences:
-            print("次のユーザは復元前と異なります。APIを起動する前に対応を決めてください")
+            print("復元前との違いは次のとおりです。APIを起動する前に対応を決めてください")
             print("\n".join(f"  {line}" for line in differences))
         return
     if options.command == "list-backups":
