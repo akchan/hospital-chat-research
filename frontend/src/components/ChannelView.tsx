@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { InviteDialog, LeaveDialog, MembersDialog, RenameDialog } from "./ChannelDialogs";
 import { Composer } from "./Composer";
-import { MessageItem } from "./MessageItem";
+import { MessageItem, SystemNote } from "./MessageItem";
 import { Alert, Button, buttonVariants } from "./ui";
 import { api, errorMessage, type Channel, type ChannelSummary, type Message } from "@/lib/api";
 import { cn, formatDay } from "@/lib/utils";
@@ -85,7 +85,7 @@ export function ChannelView({ channelId }: { channelId: number }) {
             </Button>
           ))}
       </div>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto bg-chat px-3 py-4 sm:px-6">
         {messages.isError && <Alert>{errorMessage(messages.error)}</Alert>}
         {messages.hasNextPage && (
           <div className="mb-4 text-center">
@@ -103,12 +103,17 @@ export function ChannelView({ channelId }: { channelId: number }) {
           {items.map((message, index) => {
             const previous = items[index - 1];
             const date = formatDay(message.created_at);
+            const newDay = !previous || formatDay(previous.created_at) !== date;
             return (
               <li key={message.id}>
-                {(!previous || formatDay(previous.created_at) !== date) && (
-                  <p className="my-4 text-center text-xs text-muted-foreground">{date}</p>
-                )}
-                <MessageItem message={message} channelId={channelId} />
+                {newDay && <SystemNote>{date}</SystemNote>}
+                <MessageItem
+                  message={message}
+                  channelId={channelId}
+                  continued={
+                    !newDay && previous.kind === "user" && previous.author.id === message.author.id
+                  }
+                />
               </li>
             );
           })}
@@ -175,8 +180,15 @@ function useStickyScroll(first: number, latest: number) {
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
+    let top = element.scrollTop;
     const onScroll = () => {
-      state.current.bottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+      if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
+        state.current.bottom = true;
+      } else if (element.scrollTop < top) {
+        // 上に動かしたときだけ解除する。画像の読み込みで一番下から離れた場合は含めない
+        state.current.bottom = false;
+      }
+      top = element.scrollTop;
     };
     // 画像の読み込みで高さが変わったときも、一番下を保つ
     const observer = new ResizeObserver(() => {

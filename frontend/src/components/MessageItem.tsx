@@ -1,9 +1,9 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { SmilePlus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { FileList } from "./FileList";
 import { ConfirmDialog } from "./ui";
-import { api, errorMessage, type Message, type ReactionKind } from "@/lib/api";
+import { api, errorMessage, type Message, type Person, type ReactionKind } from "@/lib/api";
 import { cn, formatDateTime, formatTime } from "@/lib/utils";
 
 const REACTIONS: { kind: ReactionKind; emoji: string; label: string }[] = [
@@ -38,7 +38,7 @@ function Linkified({ text }: { text: string }) {
         href={part}
         target="_blank"
         rel="noopener noreferrer"
-        className="text-primary underline"
+        className="text-primary-hover underline"
       >
         {part}
       </a>
@@ -48,72 +48,177 @@ function Linkified({ text }: { text: string }) {
   );
 }
 
-export function MessageItem({ message, channelId }: { message: Message; channelId: number }) {
+/** 日付や入退室など、発言ではない行。 */
+export function SystemNote({ children }: { children: ReactNode }) {
+  return (
+    <p className="mx-auto my-3 w-fit max-w-full rounded-full bg-foreground/10 px-3 py-0.5 text-center text-xs text-chat-meta">
+      {children}
+    </p>
+  );
+}
+
+/** 所属は、氏名にマウスを載せるか、氏名をタップしたときに表示する。 */
+function AuthorName({ author }: { author: Person }) {
+  const id = useId();
+  return (
+    <span className="group/name relative mb-0.5 w-fit max-w-full">
+      <button
+        type="button"
+        aria-describedby={id}
+        className="block max-w-full cursor-default truncate rounded text-xs text-chat-meta"
+      >
+        {author.name}
+      </button>
+      <span
+        id={id}
+        role="tooltip"
+        className="absolute top-full left-0 z-10 mt-1 hidden w-max max-w-60 rounded-md bg-foreground px-2.5 py-1 text-xs wrap-anywhere text-white shadow-md group-focus-within/name:block group-hover/name:block"
+      >
+        {author.department}
+      </span>
+    </span>
+  );
+}
+
+export function MessageItem({
+  message,
+  channelId,
+  continued,
+}: {
+  message: Message;
+  channelId: number;
+  /** 同じ人の投稿が続いているか。続いていれば氏名を省く */
+  continued: boolean;
+}) {
   if (message.kind !== "user") {
     return (
-      <p className="my-2 text-center text-xs text-muted-foreground">
+      <SystemNote>
         {systemText(message)} {formatTime(message.created_at)}
-      </p>
+      </SystemNote>
     );
   }
+  return <UserMessage message={message} channelId={channelId} continued={continued} />;
+}
+
+function UserMessage({
+  message,
+  channelId,
+  continued,
+}: {
+  message: Message;
+  channelId: number;
+  continued: boolean;
+}) {
+  const { author, mine } = message;
+  const client = useQueryClient();
+  const [choosing, setChoosing] = useState(false);
+  const refresh = () => client.invalidateQueries({ queryKey: ["messages", channelId] });
   return (
     <article
-      aria-label={`${message.author.name}のメッセージ`}
-      className="group rounded-md px-2 py-2 hover:bg-muted/60"
+      aria-label={`${author.name}のメッセージ`}
+      className={cn("group flex gap-2 pt-1", !continued && "pt-2.5", mine && "justify-end")}
     >
-      <p className="flex flex-wrap items-baseline gap-x-2">
-        <span className={cn("text-sm font-semibold", message.mine && "text-primary-hover")}>
-          {message.author.name}
-        </span>
-        <span className="text-xs text-muted-foreground">{message.author.department}</span>
-        <time
-          dateTime={message.created_at}
-          title={formatDateTime(message.created_at)}
-          className="text-xs text-muted-foreground"
-        >
-          {formatTime(message.created_at)}
-        </time>
-      </p>
-      {message.deleted ? (
-        <p className="text-sm text-muted-foreground italic">このメッセージは削除されました</p>
-      ) : (
-        <>
-          {message.body && (
-            <p className="text-sm break-words whitespace-pre-wrap">
-              <Linkified text={message.body} />
-            </p>
+      {!mine && (
+        <span
+          aria-hidden
+          className={cn(
+            "flex size-9 shrink-0 items-center justify-center rounded-full bg-surface text-sm font-semibold text-primary-hover select-none",
+            continued && "invisible h-0",
           )}
-          <FileList files={message.files} />
-          <Footer message={message} channelId={channelId} />
-        </>
+        >
+          {[...author.name][0]}
+        </span>
       )}
+      <div
+        className={cn(
+          "flex max-w-[88%] min-w-0 flex-col sm:max-w-[75%]",
+          mine ? "items-end" : "items-start",
+        )}
+      >
+        {!mine && !continued && <AuthorName author={author} />}
+        <div className={cn("flex max-w-full items-end gap-1.5", mine && "flex-row-reverse")}>
+          <div className={cn("grid min-w-0 gap-1.5", mine && "justify-items-end")}>
+            {(message.deleted || message.body) && (
+              <p
+                className={cn(
+                  "w-fit max-w-full rounded-2xl px-3 py-2 text-sm wrap-anywhere whitespace-pre-wrap shadow-xs",
+                  mine ? "rounded-tr-sm bg-bubble-mine" : "rounded-tl-sm bg-surface",
+                  message.deleted && "text-chat-meta italic",
+                )}
+              >
+                {message.deleted ? (
+                  "このメッセージは削除されました"
+                ) : (
+                  <Linkified text={message.body} />
+                )}
+              </p>
+            )}
+            {!message.deleted && <FileList files={message.files} />}
+          </div>
+          <div
+            className={cn(
+              "flex shrink-0 flex-col text-[0.6875rem] leading-tight whitespace-nowrap text-chat-meta",
+              mine ? "items-end" : "items-start",
+            )}
+          >
+            {message.read_count > 0 && <span>既読 {message.read_count}</span>}
+            <time dateTime={message.created_at} title={formatDateTime(message.created_at)}>
+              {formatTime(message.created_at)}
+            </time>
+          </div>
+          {!message.deleted && (
+            <div className="flex shrink-0">
+              <button
+                type="button"
+                className={ACTION}
+                aria-label="リアクションを付ける"
+                title="リアクションを付ける"
+                aria-expanded={choosing}
+                onClick={() => setChoosing(!choosing)}
+              >
+                <SmilePlus className="size-4" />
+              </button>
+              {mine && <DeleteButton message={message} onDeleted={refresh} />}
+            </div>
+          )}
+        </div>
+        {!message.deleted && (
+          <Reactions
+            message={message}
+            choosing={choosing}
+            onChosen={() => setChoosing(false)}
+            onSettled={refresh}
+          />
+        )}
+      </div>
     </article>
   );
 }
 
-function Footer({ message, channelId }: { message: Message; channelId: number }) {
-  const client = useQueryClient();
-  const [choosing, setChoosing] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const refresh = () => client.invalidateQueries({ queryKey: ["messages", channelId] });
+const ACTION =
+  "rounded p-1 text-chat-meta opacity-60 group-hover:opacity-100 hover:bg-foreground/10 focus-visible:opacity-100";
+
+function Reactions({
+  message,
+  choosing,
+  onChosen,
+  onSettled,
+}: {
+  message: Message;
+  choosing: boolean;
+  onChosen: () => void;
+  onSettled: () => Promise<void>;
+}) {
   const react = useMutation({
     mutationFn: ({ kind, on }: { kind: ReactionKind; on: boolean }) =>
       api(on ? "PUT" : "DELETE", `/messages/${message.id}/reactions/${kind}`),
-    onSettled: refresh,
-  });
-  const remove = useMutation({
-    mutationFn: () => api("DELETE", `/messages/${message.id}`),
-    onSuccess: async () => {
-      setDeleting(false);
-      await refresh();
-    },
+    onSettled,
   });
   const current = new Map(message.reactions.map((reaction) => [reaction.kind, reaction]));
   const shown = REACTIONS.filter(({ kind }) => choosing || current.has(kind));
-  const quiet =
-    "rounded p-1 text-muted-foreground opacity-60 group-hover:opacity-100 hover:bg-muted focus-visible:opacity-100";
+  if (shown.length === 0) return null;
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-1 text-xs">
+    <div className={cn("mt-1 flex flex-wrap gap-1 text-xs", message.mine && "justify-end")}>
       {shown.map(({ kind, emoji, label }) => {
         const reaction = current.get(kind);
         return (
@@ -129,7 +234,7 @@ function Footer({ message, channelId }: { message: Message; channelId: number })
               reaction?.mine && "border-primary bg-primary-soft",
             )}
             onClick={() => {
-              setChoosing(false);
+              onChosen();
               react.mutate({ kind, on: !reaction?.mine });
             }}
           >
@@ -138,42 +243,48 @@ function Footer({ message, channelId }: { message: Message; channelId: number })
           </button>
         );
       })}
+    </div>
+  );
+}
+
+function DeleteButton({
+  message,
+  onDeleted,
+}: {
+  message: Message;
+  onDeleted: () => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const remove = useMutation({
+    mutationFn: () => api("DELETE", `/messages/${message.id}`),
+    onSuccess: async () => {
+      setConfirming(false);
+      await onDeleted();
+    },
+  });
+  return (
+    <>
       <button
         type="button"
-        className={quiet}
-        aria-label="リアクションを付ける"
-        title="リアクションを付ける"
-        aria-expanded={choosing}
-        onClick={() => setChoosing(!choosing)}
+        className={ACTION}
+        aria-label="削除"
+        title="削除"
+        onClick={() => setConfirming(true)}
       >
-        <SmilePlus className="size-4" />
+        <Trash2 className="size-4" />
       </button>
-      {message.mine && (
-        <button
-          type="button"
-          className={quiet}
-          aria-label="削除"
-          title="削除"
-          onClick={() => setDeleting(true)}
-        >
-          <Trash2 className="size-4" />
-        </button>
-      )}
-      {message.read_count > 0 && (
-        <span className="ml-1 text-muted-foreground">既読 {message.read_count}</span>
-      )}
-      {deleting && (
+      {confirming && (
         <ConfirmDialog
           title="メッセージを削除しますか"
           action="削除する"
           pending={remove.isPending}
           error={remove.isError ? errorMessage(remove.error) : undefined}
           onConfirm={() => remove.mutate()}
-          onClose={() => setDeleting(false)}
+          onClose={() => setConfirming(false)}
         >
           <p>本文と添付ファイルが、参加者全員の画面から削除されます。元には戻せません。</p>
         </ConfirmDialog>
       )}
-    </div>
+    </>
   );
 }

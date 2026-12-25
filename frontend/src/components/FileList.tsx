@@ -33,9 +33,9 @@ export function FileList({ files }: { files: Attachment[] }) {
   const [warned, setWarned] = useState<Attachment | null>(null);
   if (files.length === 0) return null;
   return (
-    <ul aria-label="添付ファイル" className="mt-2 grid max-w-md gap-2">
+    <ul aria-label="添付ファイル" className="grid max-w-full gap-1.5">
       {files.map((file) => (
-        <li key={file.id} className="rounded-md border bg-surface p-2">
+        <li key={file.id} className="min-w-0 rounded-2xl bg-surface p-2.5 shadow-xs">
           {file.preview === "image" && (
             <button
               type="button"

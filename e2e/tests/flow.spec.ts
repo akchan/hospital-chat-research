@@ -94,6 +94,24 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
     ).toContainText("既読 1");
   });
 
+  await test.step("吹き出し：自分は右、相手は左に並び、所属は氏名から確認できる", async () => {
+    const [mine, theirs] = ["承知しました", "おはようございます"].map((text) =>
+      bobPage.getByRole("article").filter({ hasText: text }).getByText(text),
+    );
+    const area = await bobPage.getByRole("list", { name: "メッセージ" }).boundingBox();
+    const [right, left] = [await mine?.boundingBox(), await theirs?.boundingBox()];
+    if (!area || !right || !left) throw new Error("吹き出しが表示されていません");
+    expect(area.x + area.width - (right.x + right.width)).toBeLessThan(5);
+    expect(left.x - area.x).toBeLessThan(60);
+
+    const received = bobPage.getByRole("article").filter({ hasText: "おはようございます" });
+    const department = received.getByRole("tooltip", { name: "看護部" });
+    await expect(department).toBeHidden();
+    await received.getByRole("button", { name: alice.name }).hover();
+    await expect(department).toBeVisible();
+    await bobPage.screenshot({ path: "screenshots/08-bubbles.png" });
+  });
+
   await test.step("リアクション：人数だけが表示される", async () => {
     const received = bobPage.getByRole("article").filter({ hasText: "おはようございます" });
     await received.getByRole("button", { name: "リアクションを付ける" }).click();
