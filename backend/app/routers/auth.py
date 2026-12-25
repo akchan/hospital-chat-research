@@ -25,12 +25,23 @@ from app.deps import (
 )
 from app.models import LoginSession, RegistrationToken, TokenBatch, User
 from app.schemas import CodeBody, LoginBody, PasswordBody, RegisterBody
+from app.workers import uses_password_hash
 
 router = APIRouter(prefix="/api")
 
 LOGIN_FAILED = "職員番号かパスワードが正しくないか、一時的にログインできない状態です"
 CODE_FAILED = "コードが正しくありません"
 IP_BLOCKED = "失敗が続いたため、しばらく受け付けられません。15分ほど待ってからやり直してください"
+
+
+TOO_MANY_CHECKS = "試した回数が多すぎます。15分ほど待ってからやり直してください"
+
+
+def _allow_password_check(ctx: Context, key: str) -> bool:
+    if ctx.password_checks.blocked(key, ctx.now()):
+        return False
+    ctx.password_checks.fail(key, ctx.now())
+    return True
 
 
 def _user_context(user_id: int) -> str:
@@ -45,6 +56,7 @@ def _ip_failure(ctx: Context, ip: str, kind: str) -> None:
 
 
 @router.post("/register", status_code=201)
+@uses_password_hash
 def register(body: RegisterBody, ctx: Ctx, ip: ClientIp) -> dict[str, str]:
     if ctx.token_throttle.blocked(ip, ctx.now()):
         raise HTTPException(429, IP_BLOCKED)
@@ -54,6 +66,9 @@ def register(body: RegisterBody, ctx: Ctx, ip: ClientIp) -> dict[str, str]:
     if not usable:
         _ip_failure(ctx, ip, "registration")
         raise HTTPException(400, "登録用トークンが正しくないか、使用済みか、期限が切れています")
+    # 強さの判定は計算量が多いため、同じトークンで何度も実行させない
+    if not _allow_password_check(ctx, f"token:{token_hash}"):
+        raise HTTPException(429, TOO_MANY_CHECKS)
     problem = security.password_problem(body.password, body.login_id, body.display_name)
     if problem:
         raise HTTPException(400, problem)
@@ -158,6 +173,7 @@ def _end_unverified(db: Session, user_id: int) -> None:
 
 
 @router.post("/auth/login")
+@uses_password_hash
 def login(body: LoginBody, response: Response, ctx: Ctx, ip: ClientIp) -> dict[str, str]:
     if ctx.login_throttle.blocked(ip, ctx.now()):
         raise HTTPException(429, IP_BLOCKED)
@@ -295,11 +311,14 @@ def activate_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession
 
 
 @router.post("/auth/password")
+@uses_password_hash
 def change_password(
     body: PasswordBody, response: Response, ctx: Ctx, auth: AnySession
 ) -> dict[str, str]:
     if auth.step not in {"change_password", "ready"}:
         raise HTTPException(403, "この操作はまだ利用できません")
+    if not _allow_password_check(ctx, f"user:{auth.user_id}"):
+        raise HTTPException(429, TOO_MANY_CHECKS)
     if not _reserve_attempt(ctx, auth.user_id, auth.ip):
         raise HTTPException(429, "失敗が続いたため、しばらく変更できません")
     with ctx.db.read() as db:
@@ -307,9 +326,10 @@ def change_password(
     if not security.verify_password(user.password_hash, body.current_password):
         _attempt_failed(ctx, auth.user_id, auth.ip, "password_change")
         raise HTTPException(400, "現在のパスワードが正しくありません")
-    problem = security.password_problem(body.new_password, user.login_id, user.display_name)
-    if not problem and body.new_password == body.current_password:
-        problem = "現在と異なるパスワードにしてください"
+    if body.new_password == body.current_password:
+        problem: str | None = "現在と異なるパスワードにしてください"
+    else:
+        problem = security.password_problem(body.new_password, user.login_id, user.display_name)
     new_hash = "" if problem else security.hash_password(body.new_password)
     with ctx.db.write() as db:
         current = db.get_one(User, auth.user_id)

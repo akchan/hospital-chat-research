@@ -8,7 +8,7 @@ from ipaddress import ip_address
 from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request, Response
-from sqlalchemy import delete, select
+from sqlalchemy import bindparam, delete, select
 from sqlalchemy.orm import Session
 
 from app import security
@@ -19,14 +19,15 @@ COOKIE = "session"
 TOUCH_INTERVAL = timedelta(minutes=1)
 
 
-def get_context(request: Request) -> Context:
+async def get_context(request: Request) -> Context:
     return cast(Context, request.app.state.context)
 
 
+# スレッドの切り替えを減らすため、待ちのない判定はasyncにする
 Ctx = Annotated[Context, Depends(get_context)]
 
 
-def client_ip(request: Request) -> str:
+async def client_ip(request: Request) -> str:
     """nginxが上書きしたヘッダーを使う。APIのポートにはnginxしか接続できない。"""
     peer = request.client.host if request.client else "unknown"
     try:
@@ -60,12 +61,16 @@ def next_step(ctx: Context, user: User, session: LoginSession) -> str:
     return "ready"
 
 
+# すべてのリクエストで実行するため、組み立て済みのものを使い回す
+FIND_SESSION = (
+    select(LoginSession, User)
+    .join(User, User.id == LoginSession.user_id)
+    .where(LoginSession.token_hash == bindparam("token_hash"))
+)
+
+
 def find_session(ctx: Context, db: Session, token: str) -> tuple[LoginSession, User, str] | None:
-    row = db.execute(
-        select(LoginSession, User)
-        .join(User, User.id == LoginSession.user_id)
-        .where(LoginSession.token_hash == security.digest(token))
-    ).first()
+    row = db.execute(FIND_SESSION, {"token_hash": security.digest(token)}).first()
     if row is None:
         return None
     session, user = row
@@ -83,7 +88,7 @@ def find_session(ctx: Context, db: Session, token: str) -> tuple[LoginSession, U
     return session, user, step
 
 
-def _authenticate(request: Request, ctx: Context) -> Auth:
+def any_session(request: Request, ctx: Ctx, ip: ClientIp) -> Auth:
     token = request.cookies.get(COOKIE)
     if not token:
         raise HTTPException(401, "ログインしてください")
@@ -98,20 +103,16 @@ def _authenticate(request: Request, ctx: Context) -> Auth:
             stored = db.get(LoginSession, session.id)
             if stored is not None:
                 stored.last_seen_at = ctx.now()
-    return Auth(user.id, session.id, step, user.is_admin, client_ip(request))
+    return Auth(user.id, session.id, step, user.is_admin, ip)
 
 
-def any_session(request: Request, ctx: Ctx) -> Auth:
-    return _authenticate(request, ctx)
-
-
-def ready(auth: Annotated[Auth, Depends(any_session)]) -> Auth:
+async def ready(auth: Annotated[Auth, Depends(any_session)]) -> Auth:
     if auth.step != "ready":
         raise HTTPException(403, "この操作はまだ利用できません")
     return auth
 
 
-def admin(auth: Annotated[Auth, Depends(ready)]) -> Auth:
+async def admin(auth: Annotated[Auth, Depends(ready)]) -> Auth:
     if not auth.is_admin:
         raise HTTPException(403, "管理者だけが利用できます")
     return auth

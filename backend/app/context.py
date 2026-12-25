@@ -12,6 +12,8 @@ from app.hub import Hub
 from app.scanner import Scanner
 from app.security import SecretBox
 from app.throttle import FailureThrottle, RateCounter, RecentlySeen
+from app.uploads import UploadGate
+from app.views import ViewBuffer
 
 
 @dataclass
@@ -24,8 +26,12 @@ class Context:
     scanner: Scanner
     login_throttle: FailureThrottle
     token_throttle: FailureThrottle
+    password_checks: FailureThrottle
     downloads: RateCounter
+    previews: RateCounter
+    uploads: UploadGate
     partial_reads: RecentlySeen
+    views: ViewBuffer
 
     def now(self) -> datetime:
         return self.clock.now()

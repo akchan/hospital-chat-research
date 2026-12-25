@@ -1,4 +1,4 @@
-"""SSEの接続を管理し、更新があったことだけを通知する。本文は送らない。"""
+"""SSEの接続を管理し、更新があったことと既読の人数だけを通知する。本文は送らない。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ class Subscriber:
 class Hub:
     def __init__(self) -> None:
         self._subscribers: dict[int, list[Subscriber]] = {}
-        self._pending_reads: dict[int, set[int]] = {}
+        self._pending_reads: set[int] = set()
         self._lock = Lock()
 
     def subscribe(self, user_id: int, session_id: int) -> Subscriber:
@@ -65,16 +65,15 @@ class Hub:
         for subscriber in targets:
             subscriber.push(item)
 
-    def publish_read(self, channel_id: int, user_ids: Iterable[int]) -> None:
-        """既読は件数が多いので、チャンネルごとに一定時間分をまとめて通知する。"""
+    def mark_read(self, channel_id: int) -> None:
+        """既読は回数が多いので、チャンネルごとに一定時間分をまとめて通知する。"""
         with self._lock:
-            self._pending_reads.setdefault(channel_id, set()).update(user_ids)
+            self._pending_reads.add(channel_id)
 
-    def flush_reads(self) -> None:
+    def take_reads(self) -> set[int]:
         with self._lock:
-            pending, self._pending_reads = self._pending_reads, {}
-        for channel_id, user_ids in pending.items():
-            self.publish(user_ids, {"type": "read", "channel_id": channel_id})
+            pending, self._pending_reads = self._pending_reads, set()
+        return pending
 
     def close(self, *, user_id: int | None = None, session_id: int | None = None) -> None:
         """条件に合う接続を切る。どちらも指定しなければすべて切る。"""

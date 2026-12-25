@@ -41,9 +41,12 @@ def run_once(ctx: Context) -> None:
             db.delete(file)
     for file in orphans:
         remove_stored(ctx.settings, file.storage_name)
+    ctx.db.purge_wal()
     ctx.login_throttle.cleanup(now)
     ctx.token_throttle.cleanup(now)
+    ctx.password_checks.cleanup(now)
     ctx.downloads.cleanup(now)
+    ctx.previews.cleanup(now)
     ctx.partial_reads.cleanup(now)
 
 

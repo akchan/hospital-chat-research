@@ -20,6 +20,8 @@ from app.models import User
 from app.scanner import ClamdScanner, Scanner
 from app.schemas import clean_login_id
 from app.throttle import FailureThrottle, RateCounter, RecentlySeen
+from app.uploads import UploadGate
+from app.views import ViewBuffer
 
 logger = logging.getLogger("app")
 
@@ -52,8 +54,12 @@ def build_context(
         scanner=scanner or ClamdScanner(settings.clamav_host, settings.clamav_port),
         login_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
+        password_checks=FailureThrottle(20, settings.lock_duration),
+        previews=RateCounter(settings.bulk_preview_limit, settings.bulk_download_window),
+        uploads=UploadGate(settings),
         downloads=RateCounter(settings.bulk_download_limit, settings.bulk_download_window),
         partial_reads=RecentlySeen(timedelta(minutes=5)),
+        views=ViewBuffer(),
     )
 
 

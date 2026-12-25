@@ -5,16 +5,23 @@ import os
 import time
 import zipfile
 from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import Browser, World
+from fastapi import HTTPException
 from PIL import Image
 
-from app import maintenance
+from app import maintenance, storage
+from app.config import Settings
+from app.inspection import WALL_SECONDS, inspect_safely
 from app.models import StoredFile
 from app.routers.files import clean_filename
 from app.scanner import ScannerUnavailableError, parse_reply
+from app.throttle import RateCounter
+from app.uploads import UploadGate
 
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
 HTML = b"<!doctype html><script>alert(1)</script>"
@@ -148,7 +155,7 @@ def test_upload_limits(world: World, pair: tuple[Browser, Browser, int]) -> None
     assert world.upload(alice, channel, b"x" * (1024 * 1024)).status_code == 201
     assert world.upload(alice, channel, b"x" * (1024 * 1024 + 1)).status_code == 413
     assert world.upload(alice, channel, b"").status_code == 400
-    world.ctx.settings = replace(world.ctx.settings, min_free_bytes=2**62)
+    world.ctx.uploads = UploadGate(replace(world.ctx.settings, min_free_bytes=2**62))
     assert world.upload(alice, channel, b"x").status_code == 507
 
 
@@ -189,6 +196,54 @@ def test_bulk_download_is_flagged(world: World, pair: tuple[Browser, Browser, in
     assert "file.bulk_download" not in world.actions()
     bob.get(f"/api/files/{file}")
     assert world.actions().count("file.bulk_download") == 1
+
+
+def test_bulk_preview_is_flagged(world: World, pair: tuple[Browser, Browser, int]) -> None:
+    alice, _, channel = pair
+    world.ctx.previews = RateCounter(5, timedelta(minutes=10))
+    file = world.upload(alice, channel, image("PNG"), "a.png").json()["id"]
+    for _ in range(6):
+        alice.get(f"/api/files/{file}", params={"inline": 1})
+    assert world.actions().count("file.bulk_download") == 1
+
+
+def test_upload_gate_limits_space_and_count(settings: Settings) -> None:
+    storage.prepare(settings)
+    free = storage.free_bytes(settings)
+    gate = UploadGate(replace(settings, min_free_bytes=free // 2))
+    with gate.enter(1, free // 3):
+        # 受信中の分を差し引くため、残りの空きだけでは足りない
+        with pytest.raises(HTTPException) as caught, gate.enter(2, free // 3):
+            pass
+        assert caught.value.status_code == 507
+        with gate.enter(1, 1), pytest.raises(HTTPException) as caught, gate.enter(1, 1):
+            pass
+        assert caught.value.status_code == 429
+    with gate.enter(2, free // 3):
+        pass
+
+
+def test_unposted_files_are_limited(world: World, pair: tuple[Browser, Browser, int]) -> None:
+    alice, _, channel = pair
+    world.ctx.settings = replace(world.ctx.settings, unposted_bytes_per_user=100)
+    first = world.upload(alice, channel, b"x" * 60).json()["id"]
+    assert world.upload(alice, channel, b"x" * 60).status_code == 429
+    world.post(alice, channel, "", [first])
+    assert world.upload(alice, channel, b"x" * 60).status_code == 201
+
+
+def test_progressive_jpeg_bomb_is_cut_off(tmp_path: Path) -> None:
+    buffer = io.BytesIO()
+    Image.new("RGB", (4000, 4000)).save(buffer, "JPEG", progressive=True)
+    data = buffer.getvalue()
+    # 最後のスキャンを大量に複製し、展開に時間がかかる画像を作る
+    last = data.rindex(b"\xff\xda")
+    path = tmp_path / "bomb.jpg"
+    path.write_bytes(data[:last] + data[last:-2] * 3000 + data[-2:])
+    started = time.monotonic()
+    found = inspect_safely(path, "bomb.jpg")
+    assert time.monotonic() - started < WALL_SECONDS + 3
+    assert found.preview_type is None
 
 
 def test_range_requests_cannot_hide_downloads(

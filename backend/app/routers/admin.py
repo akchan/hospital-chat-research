@@ -27,6 +27,7 @@ from app.schemas import (
     ProfileBody,
     TokenIssueBody,
 )
+from app.workers import heavy_query, uses_password_hash
 
 router = APIRouter(prefix="/api/admin")
 
@@ -179,6 +180,7 @@ def _user_filter(
 
 
 @router.get("/users")
+@heavy_query
 def list_users(
     ctx: Ctx,
     auth: Admin,
@@ -209,6 +211,7 @@ def list_users(
 
 
 @router.get("/users.csv")
+@heavy_query
 def export_users(
     ctx: Ctx,
     auth: Admin,
@@ -356,6 +359,7 @@ def logout_user(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 
 
 @router.post("/users/{user_id}/reset-password")
+@uses_password_hash
 def reset_password(user_id: int, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, str]:
     password = security.new_temp_password()
     password_hash = security.hash_password(password)
@@ -476,6 +480,7 @@ def _audit_rows(
 
 
 @router.get("/audit")
+@heavy_query
 def list_audit(
     ctx: Ctx,
     auth: Admin,
@@ -495,6 +500,7 @@ def list_audit(
 
 
 @router.get("/audit.csv")
+@heavy_query
 def export_audit(
     ctx: Ctx,
     auth: Admin,

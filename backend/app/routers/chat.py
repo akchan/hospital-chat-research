@@ -283,6 +283,7 @@ def list_messages(
     ctx: Ctx,
     auth: Ready,
     before: Annotated[int | None, Query(ge=1)] = None,
+    after: Annotated[int | None, Query(ge=0)] = None,
 ) -> dict[str, Any]:
     with ctx.db.read() as db:
         member = membership(db, channel_id, auth.user_id)
@@ -291,12 +292,12 @@ def list_messages(
         )
         if before is not None:
             query = query.where(Message.id < before)
+        if after is not None:
+            query = query.where(Message.id > after)
         rows = list(db.scalars(query.order_by(Message.id.desc()).limit(PAGE + 1)))
         page = rows[:PAGE]
         items = serialize(db, page, member)
-    if page:
-        with ctx.db.write() as db:
-            views.touch(ctx, db, auth.user_id, channel_id, auth.ip, [m.id for m in page])
+    ctx.views.touch(ctx.now(), auth.user_id, channel_id, auth.ip, [m.id for m in page])
     return {"messages": items, "more": len(rows) > PAGE}
 
 
@@ -354,7 +355,7 @@ def post_message(channel_id: int, body: MessageBody, ctx: Ctx, auth: Ready) -> d
         if existing is None:
             raise HTTPException(409, "投稿できませんでした") from None
         return {"id": existing}
-    notify(ctx, targets, channel_id)
+    notify(ctx, targets, channel_id, "posted")
     return {"id": message.id}
 
 
@@ -385,6 +386,7 @@ def delete_message(message_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
         targets = member_ids(db, message.channel_id)
     for file in files:
         remove_stored(ctx.settings, file.storage_name)
+    ctx.db.request_purge()
     ctx.db.purge_wal()
     notify(ctx, targets, message.channel_id)
     return {"ok": True}
@@ -426,15 +428,14 @@ def mark_read(channel_id: int, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[st
         if position <= member.last_read_id:
             return {"ok": True}
         member.last_read_id = position
-        targets = member_ids(db, channel_id)
-    ctx.hub.publish_read(channel_id, targets)
+    ctx.hub.mark_read(channel_id)
     return {"ok": True}
 
 
 @router.post("/channels/{channel_id}/close")
 def close_view(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     with ctx.db.write() as db:
-        views.close(ctx, db, auth.user_id, channel_id)
+        views.close(ctx, db, auth.user_id, channel_id, auth.ip)
     return {"ok": True}
 
 

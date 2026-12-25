@@ -18,8 +18,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import maintenance
+from app import maintenance, views
 from app.bootstrap import announce_first_admin, build_context, create_first_admin
+from app.channels import publish_reads
 from app.clock import Clock
 from app.config import Settings
 from app.context import Context
@@ -27,6 +28,7 @@ from app.hub import READ_INTERVAL
 from app.routers import admin, auth, chat, files
 from app.scanner import Scanner
 from app.syslog import SyslogForwarder
+from app.workers import limit_short_threads
 
 logger = logging.getLogger("app")
 access = logging.getLogger("access")
@@ -167,6 +169,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        limit_short_threads()
         password = await asyncio.to_thread(create_first_admin, context)
         if password is not None:
             announce_first_admin(settings.initial_admin_id, password)
@@ -174,7 +177,8 @@ def create_app(
         forwarder: SyslogForwarder | None = None
         if background:
             tasks = [
-                asyncio.create_task(_repeat(READ_INTERVAL, context.hub.flush_reads)),
+                asyncio.create_task(_repeat(READ_INTERVAL, publish_reads, context)),
+                asyncio.create_task(_repeat(views.FLUSH_INTERVAL, views.flush, context)),
                 asyncio.create_task(_repeat(60, maintenance.run_once, context)),
                 asyncio.create_task(_repeat(3600, maintenance.remove_unreferenced, context)),
                 asyncio.create_task(_repeat(300, maintenance.log_disk, context)),
@@ -188,6 +192,7 @@ def create_app(
             task.cancel()
         if forwarder is not None:
             forwarder.stop()
+        await asyncio.to_thread(views.flush, context)
         context.db.close()
 
     app = FastAPI(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from itertools import accumulate
 from typing import Any
 
 from fastapi import HTTPException
@@ -14,6 +16,7 @@ from app.context import Context
 from app.models import Membership, Message, Reaction, StoredFile, User
 
 MAX_MEMBERS = 500
+READ_COUNT_MESSAGES = 50
 REACTIONS = {"like", "heart", "eyes", "pray", "tada"}
 NOT_FOUND = "見つからないか、見る権限がありません"
 
@@ -52,8 +55,30 @@ def member_ids(db: Session, channel_id: int) -> list[int]:
     )
 
 
-def notify(ctx: Context, user_ids: Iterable[int], channel_id: int) -> None:
-    ctx.hub.publish(user_ids, {"type": "channel", "channel_id": channel_id})
+def notify(ctx: Context, user_ids: Iterable[int], channel_id: int, kind: str = "channel") -> None:
+    ctx.hub.publish(user_ids, {"type": kind, "channel_id": channel_id})
+
+
+def publish_reads(ctx: Context) -> None:
+    """既読の人数を数え直して送る。参加者がそれぞれ取得するより、計算が1回で終わる。"""
+    for channel_id in ctx.hub.take_reads():
+        with ctx.db.read() as db:
+            messages = [
+                (row.id, row.author_id)
+                for row in db.execute(
+                    select(Message.id, Message.author_id)
+                    .where(Message.channel_id == channel_id)
+                    .order_by(Message.id.desc())
+                    .limit(READ_COUNT_MESSAGES)
+                )
+            ]
+            ranges = _read_ranges(db, channel_id)
+        counts = _read_counts(ranges, messages)
+        for user_id, (visible_from, _) in ranges.items():
+            visible = {str(id_): n for id_, n in counts.items() if id_ >= visible_from}
+            ctx.hub.publish(
+                [user_id], {"type": "read", "channel_id": channel_id, "counts": visible}
+            )
 
 
 def approved_users(db: Session, user_ids: Sequence[int]) -> list[User]:
@@ -133,26 +158,21 @@ def serialize(db: Session, messages: Sequence[Message], me: Membership) -> list[
         assert file.message_id is not None
         files[file.message_id].append(file_dict(file))
 
-    counts: dict[int, dict[str, int]] = defaultdict(dict)
-    for message_id, kind, count in db.execute(
-        select(Reaction.message_id, Reaction.kind, func.count())
+    # 誰が付けたかは返さず、人数と、自分が付けたかどうかだけを返す
+    reactions: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for message_id, kind, count, mine in db.execute(
+        select(
+            Reaction.message_id,
+            Reaction.kind,
+            func.count(),
+            func.max(Reaction.user_id == me.user_id),
+        )
         .where(Reaction.message_id.in_(ids))
         .group_by(Reaction.message_id, Reaction.kind)
     ):
-        counts[message_id][kind] = count
-    mine = set(
-        db.execute(
-            select(Reaction.message_id, Reaction.kind).where(
-                Reaction.message_id.in_(ids), Reaction.user_id == me.user_id
-            )
-        )
-    )
-    readers = list(
-        db.execute(
-            select(Membership.user_id, Membership.visible_from, Membership.last_read_id).where(
-                Membership.channel_id == me.channel_id, Membership.left_at.is_(None)
-            )
-        )
+        reactions[message_id].append({"kind": kind, "count": count, "mine": bool(mine)})
+    read_counts = _read_counts(
+        _read_ranges(db, me.channel_id), [(m.id, m.author_id) for m in messages]
     )
     return [
         {
@@ -165,19 +185,44 @@ def serialize(db: Session, messages: Sequence[Message], me: Membership) -> list[
             "deleted": message.deleted_at is not None,
             "mine": message.author_id == me.user_id,
             "files": files[message.id],
-            "reactions": [
-                {"kind": kind, "count": count, "mine": (message.id, kind) in mine}
-                for kind, count in counts[message.id].items()
-            ],
+            "reactions": reactions[message.id],
             # 誰が読んだかは返さず、人数だけを返す
-            "read_count": sum(
-                1
-                for user_id, visible_from, last_read in readers
-                if user_id != message.author_id and visible_from <= message.id <= last_read
-            ),
+            "read_count": read_counts[message.id],
         }
         for message in messages
     ]
+
+
+def _read_ranges(db: Session, channel_id: int) -> dict[int, tuple[int, int]]:
+    """参加者ごとの、見られる最初のメッセージと、最後に読んだメッセージ。"""
+    return {
+        user_id: (visible_from, last_read)
+        for user_id, visible_from, last_read in db.execute(
+            select(Membership.user_id, Membership.visible_from, Membership.last_read_id).where(
+                Membership.channel_id == channel_id, Membership.left_at.is_(None)
+            )
+        )
+    }
+
+
+def _read_counts(
+    ranges: dict[int, tuple[int, int]], messages: Sequence[tuple[int, int]]
+) -> dict[int, int]:
+    """メッセージごとに、投稿者を除いて読んだ人数を数える。"""
+    ids = sorted(message_id for message_id, _ in messages)
+    # 参加者とメッセージの組み合わせを全て調べる代わりに、読んだ範囲の始まりと終わりだけを数える
+    changes = [0] * (len(ids) + 1)
+    for visible_from, last_read in ranges.values():
+        start, end = bisect_left(ids, visible_from), bisect_right(ids, last_read)
+        if start < end:
+            changes[start] += 1
+            changes[end] -= 1
+    counts = dict(zip(ids, accumulate(changes), strict=False))
+    for message_id, author_id in messages:
+        visible_from, last_read = ranges.get(author_id, (0, -1))
+        if visible_from <= message_id <= last_read:
+            counts[message_id] -= 1
+    return counts
 
 
 def file_dict(file: StoredFile) -> dict[str, Any]:

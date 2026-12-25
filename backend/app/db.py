@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ def make_engine(path: Path, *, write: bool) -> Engine:
         connect_args={"timeout": 15, "check_same_thread": False},
         pool_size=1 if write else 20,
         max_overflow=0 if write else 30,
+        # 例外の文字列に、本文などの値を含めない
+        hide_parameters=True,
     )
 
     @event.listens_for(engine, "connect")
@@ -42,6 +45,8 @@ class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 前回の終了までに消せなかった分があるかもしれないため、起動後に1回は実行する
+        self._purge_requested = True
         self.write_engine = make_engine(path, write=True)
         self.read_engine = make_engine(path, write=False)
         self._writer = sessionmaker(self.write_engine, expire_on_commit=False)
@@ -58,12 +63,23 @@ class Database:
         with self._reader() as session:
             yield session
 
-    def purge_wal(self) -> None:
-        """WALに残る古い内容を消す。読み取り中の接続があれば次の機会に回す。"""
-        with self.write_engine.connect() as conn:
-            raw = conn.connection.driver_connection
-            assert raw is not None
-            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    def request_purge(self) -> None:
+        """削除した内容がWALに残っているため、purge_walで消すまで覚えておく。"""
+        self._purge_requested = True
+
+    def purge_wal(self) -> bool:
+        """WALに残る古い内容を消す。読み取り中の接続があれば待たず、次の定期処理で再び試す。"""
+        if not self._purge_requested:
+            return True
+        self._purge_requested = False
+        with closing(sqlite3.connect(self.path, timeout=0, isolation_level=None)) as conn:
+            try:
+                busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            except sqlite3.OperationalError:
+                busy = 1
+        if busy:
+            self._purge_requested = True
+        return not busy
 
     def close(self) -> None:
         self.read_engine.dispose()

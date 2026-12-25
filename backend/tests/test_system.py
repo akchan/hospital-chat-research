@@ -12,7 +12,7 @@ from argon2 import PasswordHasher
 from conftest import MEMBER, Browser, World
 
 from app import security
-from app.channels import notify
+from app.channels import notify, publish_reads
 from app.config import Settings
 from app.deps import find_session
 from app.hub import Hub
@@ -48,21 +48,48 @@ def test_hub_delivers_only_to_targets() -> None:
         hub = Hub()
         first, second = hub.subscribe(1, 10), hub.subscribe(2, 20)
         hub.publish([1], {"type": "channel", "channel_id": 5})
-        hub.publish_read(5, [1, 2])
-        hub.publish_read(5, [1])
-        hub.flush_reads()
+        hub.publish([1, 2], {"type": "posted", "channel_id": 5})
+        hub.mark_read(5)
+        hub.mark_read(5)
+        assert hub.take_reads() == {5}
+        assert hub.take_reads() == set()
         hub.close(user_id=2)
         await asyncio.sleep(0)
         assert [first.queue.get_nowait() for _ in range(first.queue.qsize())] == [
             {"type": "channel", "channel_id": 5},
-            {"type": "read", "channel_id": 5},
+            {"type": "posted", "channel_id": 5},
         ]
         assert [second.queue.get_nowait() for _ in range(second.queue.qsize())] == [
-            {"type": "read", "channel_id": 5},
+            {"type": "posted", "channel_id": 5},
             None,
         ]
 
     asyncio.run(scenario())
+
+
+def test_read_counts_are_sent_only_for_visible_messages(world: World, admin: Browser) -> None:
+    alice, bob = world.member(admin, "alice"), world.member(admin, "bob")
+    channel = world.channel(alice, admin)
+    old = world.post(alice, channel, "招待前").json()["id"]
+    alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
+    new = world.post(alice, channel, "招待後").json()["id"]
+    bob.post(f"/api/channels/{channel}/read", json={"message_id": new})
+
+    async def scenario() -> tuple[dict, dict]:
+        first = world.ctx.hub.subscribe(alice.user_id, 1)
+        second = world.ctx.hub.subscribe(bob.user_id, 2)
+        publish_reads(world.ctx)
+        await asyncio.sleep(0)
+        world.ctx.hub.unsubscribe(first)
+        world.ctx.hub.unsubscribe(second)
+        return first.queue.get_nowait(), second.queue.get_nowait()
+
+    to_alice, to_bob = asyncio.run(scenario())
+    assert to_alice["counts"][str(new)] == 1
+    assert to_alice["counts"][str(old)] == 0
+    assert str(old) not in to_bob["counts"]
+    # 誰が読んだかは送らない
+    assert set(to_bob) == {"type", "channel_id", "counts"}
 
 
 def test_hub_overflow_requests_resync() -> None:

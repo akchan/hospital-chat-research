@@ -1,7 +1,16 @@
-"""アップロードされたファイルの中身から形式を判定する。拡張子や申告された形式は信用しない。"""
+"""アップロードされたファイルの中身から形式を判定する。拡張子や申告された形式は信用しない。
+
+細工されたファイルは、展開後の大きさや計算量でサーバを停止させることがある。
+そのため、メモリと時間を制限した別のプロセスで判定する（python -m app.inspection）。
+"""
 
 from __future__ import annotations
 
+import contextlib
+import json
+import resource
+import subprocess
+import sys
 import warnings
 import zipfile
 from dataclasses import dataclass
@@ -61,6 +70,38 @@ ZIP_SUFFIXES = {
 class Inspection:
     preview_type: str | None = None
     warning: str | None = None
+
+
+MEMORY_LIMIT = 768 * 1024 * 1024
+CPU_SECONDS = 5
+WALL_SECONDS = 15
+
+
+def inspect_safely(path: Path, name: str) -> Inspection:
+    """制限を超えたら、中身を検査できないファイルとして扱う。"""
+    try:
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "app.inspection", str(path)],
+            input=name.encode(),
+            capture_output=True,
+            timeout=WALL_SECONDS,
+            check=True,
+            cwd=Path(__file__).parent.parent,
+            env={"PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"},
+        )
+        return Inspection(**json.loads(done.stdout))
+    except (subprocess.SubprocessError, ValueError, TypeError):
+        return Inspection(warning="unscannable")
+
+
+def main() -> None:
+    resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    # macOSではメモリの上限を設定できない。本番のLinuxでは必ず設定される
+    with contextlib.suppress(ValueError):
+        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+    found = inspect(Path(sys.argv[1]), sys.stdin.buffer.read().decode())
+    json.dump({"preview_type": found.preview_type, "warning": found.warning}, sys.stdout)
 
 
 def inspect(path: Path, name: str) -> Inspection:
@@ -130,3 +171,7 @@ def _audio_type(path: Path, head: bytes) -> str | None:
     if parsed is None or not getattr(parsed.info, "length", 0):
         return None
     return AUDIO_TYPES.get(type(parsed))
+
+
+if __name__ == "__main__":
+    main()

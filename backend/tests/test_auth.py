@@ -350,3 +350,10 @@ def test_cookie_attributes(world: World, admin: Browser) -> None:
     assert "samesite=strict" in cookie
     assert "path=/api" in cookie
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_password_checks_are_limited(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    body = {"current_password": PASSWORD, "new_password": PASSWORD}
+    results = [member.post("/api/auth/password", json=body).status_code for _ in range(21)]
+    assert results == [400] * 20 + [429]

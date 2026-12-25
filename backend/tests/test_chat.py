@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from urllib.parse import quote
 
 import pytest
 from conftest import MEMBER, Browser, World
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
+from app import maintenance, views
 from app.models import ChannelView
 
 
@@ -109,6 +113,31 @@ def test_paging(world: World, alice: Browser, bob: Browser) -> None:
     ).json()
     assert len(second["messages"]) == 11
     assert second["more"] is False
+
+
+def test_only_new_messages_can_be_fetched(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    first = world.post(alice, channel, "1").json()["id"]
+    world.post(alice, channel, "2")
+    url = f"/api/channels/{channel}/messages"
+    assert [m["body"] for m in bob.get(url, params={"after": first}).json()["messages"]] == ["2"]
+    bob.post(f"/api/channels/{channel}/leave")
+    alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
+    shown = bob.get(url, params={"after": 0}).json()["messages"]
+    assert [m["kind"] for m in shown] == ["invited"]
+
+
+def test_view_survives_until_idle(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    messages(bob, channel)
+    views.flush(world.ctx)
+    messages(bob, channel)
+    world.clock.advance(minutes=4)
+    maintenance.run_once(world.ctx)
+    assert "channel.viewed" not in world.actions()
+    world.clock.advance(minutes=2)
+    maintenance.run_once(world.ctx)
+    assert world.actions().count("channel.viewed") == 1
 
 
 def test_resent_message_is_stored_once(world: World, alice: Browser, bob: Browser) -> None:
@@ -234,7 +263,7 @@ def test_view_is_logged_once_with_range(world: World, alice: Browser, bob: Brows
     bob.post(f"/api/channels/{channel}/close")
     assert world.actions().count("channel.viewed") == 1
     with world.ctx.db.read() as db:
-        assert db.get(ChannelView, (bob.user_id, channel)) is None
+        assert db.scalar(select(ChannelView)) is None
     connection = sqlite3.connect(world.ctx.settings.db_path)
     detail = connection.execute(
         "SELECT detail FROM audit_logs WHERE action = 'channel.viewed'"
@@ -255,3 +284,47 @@ def test_audit_log_has_no_content(world: World, alice: Browser, bob: Browser) ->
     dump = str([(action, target, json.loads(detail)) for action, target, detail in rows])
     for word in ["名前を残さない", "患者名", "本文を残さない"]:
         assert word not in dump
+
+
+def test_views_from_another_address_are_recorded(
+    world: World, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    messages(bob, channel)
+    stolen = world.browser("10.9.9.9")
+    stolen.cookies.set("session", bob.cookies["session"], path="/api")
+    messages(stolen, channel)
+    bob.post(f"/api/channels/{channel}/close")
+    assert world.actions().count("channel.viewed") == 1
+    world.clock.advance(minutes=6)
+    maintenance.run_once(world.ctx)
+    connection = sqlite3.connect(world.ctx.settings.db_path)
+    ips = connection.execute("SELECT ip FROM audit_logs WHERE action = 'channel.viewed'").fetchall()
+    connection.close()
+    assert ips == [("10.0.0.1",), ("10.9.9.9",)]
+
+
+def test_deletion_does_not_wait_for_readers(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    marker = "UNIQUE-DELETED-WHILE-READING"
+    message = world.post(alice, channel, marker).json()["id"]
+    wal = world.ctx.settings.db_path.with_name("chat.sqlite3-wal")
+    with world.ctx.db.read() as db:
+        db.scalar(select(ChannelView))
+        started = time.monotonic()
+        assert alice.delete(f"/api/messages/{message}").status_code == 200
+        assert time.monotonic() - started < 3
+    maintenance.run_once(world.ctx)
+    raw = world.ctx.settings.db_path.read_bytes() + wal.read_bytes()
+    assert marker.encode() not in raw
+
+
+def test_database_errors_do_not_contain_content(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    with world.ctx.db.write_engine.connect() as connection:
+        pages = connection.exec_driver_sql("PRAGMA page_count").scalar()
+        connection.exec_driver_sql(f"PRAGMA max_page_count = {pages}")
+    with pytest.raises(OperationalError) as caught:
+        for _ in range(50):
+            world.post(alice, channel, "患者の情報" * 700)
+    assert "患者の情報" not in str(caught.value)

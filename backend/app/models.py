@@ -200,7 +200,8 @@ class ChannelView(Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"), primary_key=True)
-    ip: Mapped[str] = mapped_column(String(45))
+    # 同じ人が別の端末から見た場合は、別の閲覧として記録する
+    ip: Mapped[str] = mapped_column(String(45), primary_key=True)
     opened_at: Mapped[datetime]
     last_at: Mapped[datetime]
     min_id: Mapped[int]

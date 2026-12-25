@@ -5,6 +5,7 @@ x-hardening: &hardening
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  pids_limit: 200
   logging:
     driver: json-file
     options: { max-size: 20m, max-file: "5" }
@@ -13,6 +14,7 @@ services:
   nginx:
     <<: *hardening
     build: { context: ., dockerfile: nginx/Dockerfile }
+    mem_limit: 512m
     ports: ["${HTTP_PORT:-8080}:8080"]
     networks: [web]
     depends_on:
@@ -23,6 +25,8 @@ services:
   api:
     <<: *hardening
     build: { context: ., dockerfile: backend/Dockerfile }
+    # 添付ファイルの判定（1件768MBまで）が重なっても、ホスト全体には影響させない
+    mem_limit: 3g
     networks: [web, scan]
     tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700"]
     volumes:
@@ -49,6 +53,7 @@ services:
     <<: *hardening
     image: clamav/clamav:1.5.5_base-debian-unprivileged
     command: ["clamd", "--config-file=/conf/clamd.conf"]
+    mem_limit: 4g
     networks: [scan]
     depends_on:
       clamav-updater: { condition: service_healthy }
@@ -65,6 +70,7 @@ services:
   clamav-updater:
     <<: *hardening
     image: clamav/clamav:1.5.5_base-debian-unprivileged
+    mem_limit: 2g
     command: ["freshclam", "--daemon", "--foreground", "--stdout", "--config-file=/conf/freshclam.conf"]
     networks: [update]
     tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700", "/run/clamav:uid=1000,gid=1000,mode=0700"]

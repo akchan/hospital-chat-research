@@ -132,7 +132,7 @@ def upgrade() -> None:
             ["user_id"],
             ["users.id"],
         ),
-        sa.PrimaryKeyConstraint("user_id", "channel_id"),
+        sa.PrimaryKeyConstraint("user_id", "channel_id", "ip"),
     )
     op.create_table(
         "memberships",

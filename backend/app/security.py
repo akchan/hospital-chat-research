@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 from pathlib import Path
-from threading import BoundedSemaphore
 
 import pyotp
 from argon2 import PasswordHasher
@@ -26,21 +25,17 @@ PASSWORD_MAX = 128
 TOTP_PERIOD = 30
 
 _hasher = PasswordHasher()
-# 1回の計算に64MBを使うため、同時に計算する数を抑える
-_HASH_SLOTS = BoundedSemaphore(4)
 _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 
 
 def hash_password(password: str) -> str:
-    with _HASH_SLOTS:
-        return _hasher.hash(password)
+    return _hasher.hash(password)
 
 
 def verify_password(password_hash: str | None, password: str) -> bool:
     """対象がいない場合も同じ計算をして、応答時間からIDの有無を推測されないようにする。"""
     try:
-        with _HASH_SLOTS:
-            matched = _hasher.verify(password_hash or _DUMMY_HASH, password)
+        matched = _hasher.verify(password_hash or _DUMMY_HASH, password)
     except (VerificationError, InvalidHashError):
         return False
     return matched and password_hash is not None
@@ -56,8 +51,8 @@ def password_problem(password: str, login_id: str, display_name: str = "") -> st
         return "パスワードには英字と数字の両方を入れてください"
     if login_id.lower() in password.lower():
         return "パスワードに職員番号を含めないでください"
-    # zxcvbnが扱えるのは72文字まで
-    if zxcvbn(password[:72], user_inputs=[login_id, display_name])["score"] < 3:
+    # 長い入力では計算に1秒以上かかることがあるため、先頭だけを調べる
+    if zxcvbn(password[:32], user_inputs=[login_id, display_name])["score"] < 3:
         return "推測されやすいパスワードです。別のパスワードにしてください"
     return None
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import secrets
 import unicodedata
 from pathlib import Path
@@ -10,16 +9,19 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import audit
 from app.channels import NOT_FOUND, file_dict, membership
 from app.context import Context
 from app.deps import Auth, Ctx, Ready
-from app.inspection import Inspection, inspect
+from app.inspection import Inspection, inspect_safely
 from app.models import StoredFile
 from app.scanner import ScannerUnavailableError
-from app.storage import free_bytes, remove_stored, stored_path
+from app.storage import remove_stored, stored_path
+from app.workers import in_upload_pool
 
 router = APIRouter(prefix="/api")
 
@@ -43,25 +45,37 @@ def clean_filename(value: str) -> str:
 async def upload(channel_id: int, request: Request, ctx: Ctx, auth: Ready) -> dict[str, Any]:
     settings = ctx.settings
     name = clean_filename(request.headers.get("x-file-name", ""))
+    declared = request.headers.get("content-length", "")
+    size = int(declared) if declared.isdecimal() else settings.max_file_bytes
+    if size > settings.max_file_bytes:
+        raise HTTPException(413, _too_large(settings.max_file_bytes))
 
     def check() -> None:
         with ctx.db.read() as db:
             membership(db, channel_id, auth.user_id)
-        if free_bytes(settings) < settings.min_free_bytes:
-            raise HTTPException(
-                507, "サーバの空き容量が不足しているため、ファイルを受け付けられません"
+            unposted = db.scalar(
+                select(func.sum(StoredFile.size)).where(
+                    StoredFile.uploader_id == auth.user_id, StoredFile.message_id.is_(None)
+                )
             )
+        if (unposted or 0) + size > settings.unposted_bytes_per_user:
+            raise HTTPException(429, "投稿していない添付ファイルが多すぎます。先に投稿してください")
 
-    await asyncio.to_thread(check)
+    await run_in_threadpool(check)
     storage_name = secrets.token_hex(32)
     temporary = settings.tmp_dir / storage_name
-    try:
-        size = await _receive(request, temporary, settings.max_file_bytes)
-        return await asyncio.to_thread(
-            _accept, ctx, auth, channel_id, name, temporary, storage_name, size
-        )
-    finally:
-        temporary.unlink(missing_ok=True)
+    with ctx.uploads.enter(auth.user_id, size):
+        try:
+            received = await _receive(request, temporary, size)
+            return await in_upload_pool(
+                _accept, ctx, auth, channel_id, name, temporary, storage_name, received
+            )
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _too_large(limit: int) -> str:
+    return f"ファイルは{limit // 1024 // 1024}MBまでです"
 
 
 async def _receive(request: Request, path: Path, limit: int) -> int:
@@ -70,8 +84,8 @@ async def _receive(request: Request, path: Path, limit: int) -> int:
         async for chunk in request.stream():
             size += len(chunk)
             if size > limit:
-                raise HTTPException(413, f"ファイルは{limit // 1024 // 1024}MBまでです")
-            await asyncio.to_thread(file.write, chunk)
+                raise HTTPException(413, _too_large(limit))
+            await in_upload_pool(file.write, chunk)
     if size == 0:
         raise HTTPException(400, "空のファイルは送れません")
     return size
@@ -103,7 +117,7 @@ def _accept(
                 size=size,
             )
         raise HTTPException(422, "ウイルスが検出されたため、受け付けませんでした")
-    found = inspect(temporary, name)
+    found = inspect_safely(temporary, name)
     if result.verdict != "clean":
         found = Inspection(warning=found.warning or result.verdict)
     destination = stored_path(ctx.settings, storage_name)
@@ -169,7 +183,9 @@ def download(
         and "range" in request.headers
     )
     if not continued:
-        bulk = not preview and ctx.downloads.hit(auth.user_id, ctx.now())
+        # 画面に表示するだけでも読み込まれるため、プレビューは別の上限で数える
+        counter = ctx.previews if preview else ctx.downloads
+        bulk = counter.hit(auth.user_id, ctx.now())
         with ctx.db.write() as db:
             audit.record(
                 db,
@@ -188,7 +204,7 @@ def download(
                     actor_id=auth.user_id,
                     ip=auth.ip,
                     target=f"user:{auth.user_id}",
-                    limit=ctx.settings.bulk_download_limit,
+                    preview=preview,
                 )
     disposition = "inline" if preview else "attachment"
     return Response(
