@@ -190,11 +190,12 @@ function useStickyScroll(first: number, latest: number) {
       }
       top = element.scrollTop;
     };
-    // 画像の読み込みで高さが変わったときも、一番下を保つ
+    // 画像の読み込みや入力欄の大きさで高さが変わったときも、一番下を保つ
     const observer = new ResizeObserver(() => {
       if (state.current.bottom) element.scrollTop = element.scrollHeight;
     });
     element.addEventListener("scroll", onScroll, { passive: true });
+    observer.observe(element);
     if (element.lastElementChild) observer.observe(element.lastElementChild);
     return () => {
       element.removeEventListener("scroll", onScroll);
