@@ -1,0 +1,222 @@
+"""APIサーバの組み立て。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from threading import Thread
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app import maintenance
+from app.bootstrap import announce_first_admin, build_context, create_first_admin
+from app.clock import Clock
+from app.config import Settings
+from app.context import Context
+from app.hub import READ_INTERVAL
+from app.routers import admin, auth, chat, files
+from app.scanner import Scanner
+from app.syslog import SyslogForwarder
+
+logger = logging.getLogger("app")
+access = logging.getLogger("access")
+
+MAX_JSON_BYTES = 256 * 1024
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+FIELD_NAMES = dict(
+    [
+        ("token", "登録用トークン"),
+        ("login_id", "職員番号"),
+        ("display_name", "氏名"),
+        ("department", "所属"),
+        ("password", "パスワード"),
+        ("new_password", "新しいパスワード"),
+        ("current_password", "現在のパスワード"),
+        ("body", "メッセージ"),
+        ("name", "チャンネル名"),
+        ("member_ids", "相手"),
+        ("user_ids", "対象のユーザ"),
+        ("file_ids", "ファイル"),
+        ("count", "発行数"),
+        ("confirmation", "確認方法"),
+        ("code", "コード"),
+    ]
+)
+
+
+class GuardMiddleware:
+    """更新系のOriginの検査、本文サイズの制限、応答時間の記録。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            key.decode("latin-1"): value.decode("latin-1") for key, value in scope["headers"]
+        }
+        started = time.monotonic()
+        status = 500
+
+        async def send_checked(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                names = {key.lower() for key, _ in message["headers"]}
+                if b"cache-control" not in names:
+                    message["headers"] = [*message["headers"], (b"cache-control", b"no-store")]
+            await send(message)
+
+        if scope["method"] not in SAFE_METHODS and not _same_origin(headers):
+            await _error(403, "リクエストの送信元が正しくありません")(scope, receive, send_checked)
+        else:
+            limited = receive if _is_upload(scope) else _limit_body(receive, MAX_JSON_BYTES)
+            await self.app(scope, limited, send_checked)
+
+        route = scope.get("route")
+        path = getattr(route, "path", "-")
+        if path != "/healthz":
+            # 検索語や対象のIDを残さないよう、URLではなく経路の定義を記録する
+            access.info(
+                json.dumps(
+                    {
+                        "type": "access",
+                        "method": scope["method"],
+                        "path": path,
+                        "status": status,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                    }
+                )
+            )
+
+
+def _same_origin(headers: dict[str, str]) -> bool:
+    origin = headers.get("origin", "")
+    host = headers.get("host", "")
+    return bool(host) and origin in {f"http://{host}", f"https://{host}"}
+
+
+def _is_upload(scope: Scope) -> bool:
+    path: str = scope["path"]
+    return path.startswith("/api/channels/") and path.endswith("/files")
+
+
+def _limit_body(receive: Receive, limit: int) -> Receive:
+    received = 0
+
+    async def wrapped() -> Message:
+        nonlocal received
+        message = await receive()
+        received += len(message.get("body", b""))
+        if received > limit:
+            raise HTTPException(413, "リクエストが大きすぎます")
+        return message
+
+    return wrapped
+
+
+def _error(status: int, message: str) -> JSONResponse:
+    return JSONResponse({"detail": message}, status_code=status)
+
+
+async def _on_validation_error(request: Request, error: Exception) -> JSONResponse:
+    """入力値（パスワードなど）を応答に含めない。"""
+    assert isinstance(error, RequestValidationError)
+    first = error.errors()[0]
+    field = str(first["loc"][-1]) if first["loc"] else ""
+    label = FIELD_NAMES.get(field, "入力内容")
+    context = first.get("ctx", {})
+    if first["type"] == "string_too_long":
+        reason = f"{context['max_length']}文字以内で入力してください"
+    elif first["type"] == "value_error":
+        reason = str(context["error"])
+    else:
+        reason = "正しく入力してください"
+    return _error(422, f"{label}: {reason}")
+
+
+async def _repeat(interval: float, action: Any, *args: Any) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(action, *args)
+        except Exception:
+            logger.exception("定期処理に失敗しました")
+
+
+def create_app(
+    settings: Settings,
+    *,
+    clock: Clock | None = None,
+    scanner: Scanner | None = None,
+    background: bool = True,
+) -> FastAPI:
+    context = build_context(settings, clock=clock, scanner=scanner)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        password = await asyncio.to_thread(create_first_admin, context)
+        if password is not None:
+            announce_first_admin(settings.initial_admin_id, password)
+        tasks: list[asyncio.Task[None]] = []
+        forwarder: SyslogForwarder | None = None
+        if background:
+            tasks = [
+                asyncio.create_task(_repeat(READ_INTERVAL, context.hub.flush_reads)),
+                asyncio.create_task(_repeat(60, maintenance.run_once, context)),
+                asyncio.create_task(_repeat(3600, maintenance.remove_unreferenced, context)),
+                asyncio.create_task(_repeat(300, maintenance.log_disk, context)),
+            ]
+            if settings.syslog_host:
+                forwarder = SyslogForwarder(settings, context.db)
+                Thread(target=forwarder.run, name="syslog", daemon=True).start()
+        yield
+        context.hub.close()
+        for task in tasks:
+            task.cancel()
+        if forwarder is not None:
+            forwarder.stop()
+        context.db.close()
+
+    app = FastAPI(
+        title="院内チャット", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
+    app.state.context = context
+    app.add_middleware(GuardMiddleware)
+    app.add_exception_handler(RequestValidationError, _on_validation_error)
+    for module in (auth, chat, files, admin):
+        app.include_router(module.router)
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        with context.db.read() as db:
+            db.execute(text("SELECT 1"))
+        return {"status": "ok"}
+
+    return app
+
+
+def configure_logging() -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
+def production() -> FastAPI:
+    configure_logging()
+    return create_app(Settings.from_env())
+
+
+__all__ = ["Context", "create_app", "production"]
