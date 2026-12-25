@@ -1,0 +1,240 @@
+# 運用手順書
+
+コマンドは、リポジトリのフォルダで実行します。
+
+## 1. 構成
+
+```mermaid
+flowchart LR
+    phone[スマートフォンのブラウザ] -- "HTTP 8080" --> nginx
+    subgraph host[院内サーバ]
+        nginx["nginx<br>画面の配信と中継"] -- "/api/" --> api["api<br>FastAPI（1プロセス）"]
+        api -- ファイルの検査 --> clamav["clamav<br>外部と通信できない"]
+        updater[clamav-updater] -- 定義ファイル --> clamav
+        api --- db[("db<br>SQLite")]
+        api --- files[("files<br>添付ファイル")]
+        api --- keys[("keys<br>暗号化の鍵")]
+        api --- backups[("backups")]
+        files -. 読み取り専用 .-> nginx
+    end
+    updater -- HTTPS --> mirror[ClamAVの配布元または院内ミラー]
+    api -. 設定した場合 .-> syslog[syslogサーバ]
+```
+
+ホストに公開するのはnginxの8080番だけです。ファイアウォールでも、院内ネットワークからの8080番だけを許可します。
+
+| ボリューム | 内容 | 失ったとき |
+|---|---|---|
+| `db` | アカウント、メッセージ、監査ログ | バックアップから復元する |
+| `files` | 添付ファイル | バックアップから復元する |
+| `keys` | 二要素認証の秘密鍵を暗号化する鍵 | 全員が二要素認証を登録し直す |
+| `backups` | バックアップ | 別の場所に写したものを使う |
+| `clamav_db` | ウイルスの定義ファイル | 自動で取得し直す |
+
+## 2. 日常の確認
+
+```sh
+docker compose ps                        # 4つとも healthy であること
+docker compose logs --since 24h api      # 警告とディスクの空き
+```
+
+- 管理画面の「監査ログ」を「要確認」で絞り込み、毎日確認します。ログイン制限の発動、管理者権限の付与、パスワードのリセット、大量ダウンロード、ウイルスの検出などが表示されます。
+- ウイルスの定義が更新されているかを、`docker compose logs --since 24h clamav-updater` で確認します。
+- ディスクの空きは、5分ごとにapiのログに出ます。設定値（初期値5GB）を下回ると警告になり、アップロードだけが拒否されます。
+
+## 3. バックアップ
+
+### 3.1 取得
+
+稼働中に実行できます。DBと添付ファイルを写し、整合性を検査してから完成とします。
+
+```sh
+docker compose exec -T api python -m app.cli backup
+docker compose exec -T api python -m app.cli list-backups
+```
+
+初期設定では新しい7世代を残し、古いものから削除します。毎日2時に実行する場合は、サーバのcronに次のように登録します。
+
+```cron
+0 2 * * * cd /opt/hospital-chat && docker compose exec -T api python -m app.cli backup || logger -p user.err "hospital-chat backup failed"
+```
+
+### 3.2 別の場所への保管
+
+`backups` ボリュームは同じサーバにあるため、サーバの故障やランサムウェアの被害では同時に失われます。取得のたびに、別の場所へ写します。
+
+```sh
+docker compose cp api:/backups/backup-20270101T170000Z /mnt/backup/
+```
+
+- 直近の2世代は、すぐに復元できる場所に置きます。3世代目以降は、書き込みも削除もできない場所（ネットワークから切り離した媒体、WORM対応のストレージなど）に移します。
+- バックアップには患者情報が含まれることがあります。暗号化したディスクに置き、アクセスできる人を限ります。
+
+### 3.3 暗号化の鍵
+
+鍵はバックアップに含まれません。DBと鍵が同時に漏れると、二要素認証の秘密鍵を解読されるためです。初回起動の後に1度だけ取り出し、バックアップとは別の場所（金庫に入れた媒体など）に保管します。
+
+```sh
+docker compose cp api:/keys ./keys-copy
+```
+
+取り出したものを保管場所に移したら、サーバに残った `keys-copy` は削除します。
+
+### 3.4 復元
+
+復元すると、バックアップより後の投稿やアカウントの変更は失われます。
+
+1. APIを止めます。
+
+   ```sh
+   docker compose stop nginx api
+   ```
+
+2. バックアップを選んで復元します。
+
+   ```sh
+   docker compose run --rm --no-deps api python -m app.cli list-backups
+   docker compose run --rm --no-deps api python -m app.cli restore backup-20270101T170000Z
+   ```
+
+3. 表示された「復元前との違い」を確認します。停止した職員や、解除した管理者権限が元に戻っていることがあります。表示を控え、再開した直後に管理画面で直します。急ぐ必要がある場合は、`nginx` を起動する前にネットワークからの接続を遮断しておきます。
+
+4. 再開します。
+
+   ```sh
+   docker compose up --detach --wait
+   ```
+
+- 全員のログインが解除され、未使用の登録用トークンはすべて失効します。トークンは発行し直します。
+- 復元したことは、監査ログに「要確認」として残ります。
+- 復元前のDBは、`db` ボリュームに `before-restore-日時.sqlite3` という名前で残ります。バックアップより後の監査ログを調べるときに使います。削除済みの本文が含まれることもあるため、不要になったら削除します。
+
+別のサーバに復元する場合は、起動する前に、保管しておいた鍵とバックアップをボリュームに入れます。
+
+```sh
+docker compose create
+docker compose cp ./keys-copy/. api:/keys/
+docker compose cp /mnt/backup/backup-20270101T170000Z api:/backups/
+docker compose run --rm --no-deps --user root --cap-add CHOWN --cap-add DAC_OVERRIDE \
+    api chown -R app:app /keys /backups
+```
+
+この後は、上の手順2から進めます。元のDBがないため、復元前との違いは表示されません。バックアップを取得した後に停止した職員がいれば、再開した直後に停止し直します。
+
+年に1度は、本番とは別のサーバで復元の訓練を行います。
+
+## 4. アカウントの管理
+
+### 4.1 棚卸し（3か月ごと）
+
+1. 「管理」の「ユーザ」から、一覧をCSVで出力します。
+2. 人事の名簿と照合し、退職者と長期休職者のアカウントを停止します。
+3. 90日以上ログインのないユーザを絞り込み、利用を続けるかを所属長に確認します。
+4. 管理者権限を持つ人が、必要な人数に収まっているかを確認します。
+5. 使っていない登録用トークンを失効させます。
+6. 実施日、実施者、変更の内容を記録します。
+
+### 4.2 退職と異動
+
+- 退職した人は、その日のうちに停止します。過去の投稿と氏名は残ります。
+- 異動した人は、所属を変更します。所属を変えてもチャンネルへの参加は続くため、前の部署の情報を見せない場合は「全チャンネルからの退出」も実行します。
+
+### 4.3 本人確認
+
+パスワードのリセットと二要素認証の解除は、なりすましに使われるおそれがあります。職員証を対面で見る、登録済みの内線にかけ直すなど、院内で決めた方法で本人を確認し、その方法を画面に入力します。
+
+### 4.4 管理者がログインできないとき
+
+```sh
+docker compose exec api python -m app.cli recover-admin <職員番号>
+```
+
+仮パスワードを発行し、二要素認証の登録を解除します。使用したことは、監査ログに「要確認」として残ります。
+
+## 5. 侵害が疑われるとき
+
+不審なログイン、身に覚えのない投稿、大量ダウンロードの記録、ウイルスの検出が続く場合などの手順です。院内のインシデント対応の担当者に、最初に連絡します。
+
+### 5.1 特定のアカウントだけが疑わしい場合
+
+1. 「ユーザ」で対象者を停止します。その時点で、すべての端末のログインが解除されます。
+2. 監査ログを対象者で絞り込み、CSVで保存します。接続元IP、閲覧したチャンネル、取得したファイルを調べます。
+3. 本人に状況を確認し、パスワードのリセットと二要素認証の解除を行ってから再開します。
+
+### 5.2 サーバや管理者のアカウントが疑わしい場合
+
+1. サーバをネットワークから切り離します。電源は切りません。
+2. 利用を止めます。コンテナとボリュームは削除しません（`down --volumes` を実行しません）。
+
+   ```sh
+   docker compose stop nginx
+   ```
+
+3. 証跡を保全します。日時、操作した人、実行したコマンドも記録します。
+
+   ```sh
+   mkdir -m 700 evidence
+   docker compose logs --timestamps --no-color > evidence/containers.log
+   docker compose stop api
+   docker compose cp api:/data/db evidence/db
+   docker compose cp api:/data/files evidence/files
+   (cd evidence && find . -type f ! -name SHA256SUMS -exec sha256sum {} + > SHA256SUMS)
+   ```
+
+   syslogへ転送している場合は、転送先の記録と照合します。サーバを操作できる人はDBを書き換えられるため、件数や内容に差がないかを調べます。
+
+4. 影響の範囲を調べ、個人情報保護委員会や所管官庁への報告が必要かを、院内の規程に従って判断します。
+5. サーバを作り直し、侵害より前のバックアップから復元します（3.4）。侵害された時期が分からない場合は、書き込みできない場所に保管した世代を使います。
+6. 暗号化の鍵も漏れた可能性がある場合は、鍵を戻さずに起動します。古い登録は使えなくなるため、管理者は `recover-admin` で、他の全員は管理画面から二要素認証を解除して登録し直します。
+
+### 5.3 全員のログインを解除する
+
+DBに保存しているセッションをすべて削除します。
+
+```sh
+docker compose stop api
+docker compose run --rm --no-deps api python -c \
+    "import sqlite3; c = sqlite3.connect('/data/db/chat.sqlite3'); c.execute('DELETE FROM sessions'); c.commit()"
+docker compose up --detach --wait
+```
+
+この操作はアプリの監査ログに残らないため、実施した日時と理由を別に記録します。
+
+## 6. 更新
+
+1. 変更内容を確認し、`scripts/check.sh` を実行します。
+2. バックアップを取得します。
+3. 更新します。DBの形式の変更は、起動時に自動で適用されます。
+
+   ```sh
+   docker compose up --detach --build --wait
+   ```
+
+依存パッケージとイメージのバージョンは固定しています。月に1度は `scripts/check.sh` で既知の脆弱性を調べ、見つかったら更新します。使っているソフトウェアの一覧は、`scripts/sbom.sh` で出力できます。
+
+## 7. 設定
+
+`.env.example` に、変更できる項目をまとめています。変更後は `docker compose up --detach --wait` を実行します。
+
+### 7.1 監査ログの転送
+
+`.env` に転送先を書きます。
+
+```sh
+SYSLOG_HOST=syslog.example.internal
+SYSLOG_PORT=6514
+SYSLOG_PROTOCOL=tls
+SYSLOG_CA_FILE=/syslog-ca.pem
+```
+
+院内の認証局を使う場合は、証明書をコンテナに見せるため、`compose.override.yaml` を作ります。
+
+```yaml
+services:
+  api:
+    volumes: ["./syslog-ca.pem:/syslog-ca.pem:ro"]
+```
+
+### 7.2 インターネットに接続できない場合
+
+`clamav/freshclam.conf` の `DatabaseMirror` を、院内のミラーに変更し、`docker compose restart clamav-updater` を実行します。ミラーがなければ、同梱された定義のまま検査が続くため、新しいウイルスを検出できません。
