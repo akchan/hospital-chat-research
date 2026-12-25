@@ -19,6 +19,7 @@ STALE_SECONDS = 3600
 
 def run_once(ctx: Context) -> None:
     now = ctx.now()
+    views.flush(ctx)
     with ctx.db.write() as db:
         db.execute(
             delete(LoginSession).where(

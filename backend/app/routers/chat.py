@@ -260,6 +260,7 @@ def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str
 
 @router.post("/channels/{channel_id}/leave")
 def leave_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    views.flush(ctx)
     with ctx.db.write() as db:
         member = membership(db, channel_id, auth.user_id)
         leave(ctx, db, member)
@@ -434,6 +435,7 @@ def mark_read(channel_id: int, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[st
 
 @router.post("/channels/{channel_id}/close")
 def close_view(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+    views.flush(ctx)
     with ctx.db.write() as db:
         views.close(ctx, db, auth.user_id, channel_id, auth.ip)
     return {"ok": True}

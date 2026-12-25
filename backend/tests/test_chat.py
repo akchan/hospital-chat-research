@@ -328,3 +328,21 @@ def test_database_errors_do_not_contain_content(world: World, alice: Browser, bo
         for _ in range(50):
             world.post(alice, channel, "患者の情報" * 700)
     assert "患者の情報" not in str(caught.value)
+
+
+def test_views_are_kept_when_they_cannot_be_stored(
+    world: World, alice: Browser, bob: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = world.channel(alice, bob)
+    messages(bob, channel)
+
+    def fail(*_: object) -> None:
+        raise RuntimeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(views, "_store", fail)
+        with pytest.raises(RuntimeError):
+            views.flush(world.ctx)
+    messages(bob, channel)
+    bob.post(f"/api/channels/{channel}/close")
+    assert world.actions().count("channel.viewed") == 1

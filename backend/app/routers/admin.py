@@ -402,6 +402,7 @@ def channel_count(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
 @router.post("/users/{user_id}/leave-all")
 def leave_all(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
     targets: dict[int, list[int]] = {}
+    views.flush(ctx)
     with ctx.db.write() as db:
         user = db.get(User, user_id)
         if user is None or user.status not in {"approved", "suspended"}:
