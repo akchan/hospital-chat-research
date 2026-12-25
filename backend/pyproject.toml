@@ -1,0 +1,52 @@
+[project]
+name = "hospital-chat-api"
+version = "0.1.0"
+description = "API server for the in-hospital chat application"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "alembic",
+    "argon2-cffi",
+    "cryptography",
+    "fastapi",
+    "pyotp",
+    "segno",
+    "sqlalchemy",
+    "uvicorn",
+    "zxcvbn",
+    "pillow",
+    "mutagen",
+]
+
+[project.optional-dependencies]
+dev = ["httpx2", "mypy", "pip-audit", "pytest", "pytest-xdist", "ruff"]
+
+[tool.setuptools]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"app/migrations/versions/*" = ["E501"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+
+[tool.mypy]
+strict = true
+files = ["app"]
+
+[[tool.mypy.overrides]]
+module = ["mutagen.*", "zxcvbn.*"]
+ignore_missing_imports = true
