@@ -274,8 +274,9 @@ def test_audit_filters(world: World, admin: Browser) -> None:
     admin.post(
         f"/api/admin/users/{member.user_id}/admin", json={"is_admin": True, **world.reauth(admin)}
     )
-    flagged = admin.get("/api/admin/audit", params={"attention": 1}).json()["entries"]
-    assert [e["action"] for e in flagged] == ["admin.granted"]
+    result = admin.get("/api/admin/audit", params={"attention": 1}).json()
+    assert [e["action"] for e in result["entries"]] == ["admin.granted"]
+    assert result["actions"] == sorted(set(world.actions()) - {"audit.viewed"})
     by_actor = admin.get("/api/admin/audit", params={"actor": MEMBER}).json()["entries"]
     assert {e["actor"] for e in by_actor} == {member.user_id}
     assert admin.get("/api/admin/audit", params={"since": "2026-12-25"}).status_code == 400

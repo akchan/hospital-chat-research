@@ -524,6 +524,14 @@ def _audit_rows(
     ]
 
 
+def _audit_actions(db: Session) -> list[str]:
+    """記録されている操作の種類。全件を調べず、索引をたどって次の種類へ飛びながら集める。"""
+    found = select(func.min(AuditLog.action).label("action")).cte(recursive=True)
+    following = select(func.min(AuditLog.action)).where(AuditLog.action > found.c.action)
+    found = found.union_all(select(following.scalar_subquery()).where(found.c.action.is_not(None)))
+    return list(db.scalars(select(found.c.action).where(found.c.action.is_not(None))))
+
+
 @router.get("/audit")
 @heavy_query
 def list_audit(
@@ -537,9 +545,11 @@ def list_audit(
     page: Page = 1,
 ) -> dict[str, Any]:
     where = _audit_filter(actor.strip(), action, attention, since, until)
-    with ctx.db.write() as db:
+    # 検索の間、投稿などの書き込みを待たせないよう、読み取りを先に済ませる
+    with ctx.db.read() as db:
         rows = _audit_rows(db, where, (page - 1) * PAGE, PAGE + 1)
-        actions = list(db.scalars(select(AuditLog.action).distinct().order_by(AuditLog.action)))
+        actions = _audit_actions(db)
+    with ctx.db.write() as db:
         audit.record(db, ctx.now(), "audit.viewed", actor_id=auth.user_id, ip=auth.ip, page=page)
     return {"entries": rows[:PAGE], "more": len(rows) > PAGE, "actions": actions}
 

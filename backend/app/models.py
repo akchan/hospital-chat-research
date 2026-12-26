@@ -218,6 +218,8 @@ class AuditLog(Base):
         Index("ix_audit_at", "at"),
         Index("ix_audit_actor", "actor_id", "at"),
         Index("ix_audit_action", "action", "at"),
+        # 「要確認」はごく一部なので、その行だけを索引に入れる
+        Index("ix_audit_attention", "id", sqlite_where=text("attention IS 1")),
         {"sqlite_autoincrement": True},
     )
 
