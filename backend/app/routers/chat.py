@@ -36,6 +36,7 @@ from app.hub import RECONNECT
 from app.models import Channel, Membership, Message, Reaction, StoredFile, User
 from app.schemas import (
     ChannelBody,
+    Id,
     InviteBody,
     LeaveBody,
     MemberBody,
@@ -73,7 +74,7 @@ def search_users(
     auth: Ready,
     q: Annotated[str, Query(max_length=50)] = "",
     page: Annotated[int, Query(ge=1, le=1000)] = 1,
-    exclude_channel: int | None = None,
+    exclude_channel: Id | None = None,
 ) -> dict[str, Any]:
     """招待する相手の検索。職員番号では検索できず、結果にも含めない。"""
     query = select(User).where(User.status == "approved", User.id != auth.user_id)
@@ -245,7 +246,7 @@ def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
 
 
 @router.get("/channels/{channel_id}")
-def get_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, Any]:
+def get_channel(channel_id: Id, ctx: Ctx, auth: Ready) -> dict[str, Any]:
     with ctx.db.read() as db:
         membership(db, channel_id, auth.user_id)
         channel = db.get_one(Channel, channel_id)
@@ -269,7 +270,7 @@ def get_channel(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, Any]:
 
 @router.patch("/channels/{channel_id}")
 def rename_channel(
-    channel_id: int, body: RenameBody, ctx: Ctx, auth: Ready
+    channel_id: Id, body: RenameBody, ctx: Ctx, auth: Ready
 ) -> dict[str, str | None]:
     name = optional_name(body.name)
     with ctx.db.write() as db:
@@ -291,7 +292,7 @@ def rename_channel(
 
 
 @router.post("/channels/{channel_id}/invite")
-def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
+def invite(channel_id: Id, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     with ctx.db.write() as db:
         membership(db, channel_id, auth.user_id)
         current = set(member_ids(db, channel_id))
@@ -319,7 +320,7 @@ def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str
 
 @router.post("/channels/{channel_id}/leave")
 def leave_channel(
-    channel_id: int, ctx: Ctx, auth: Ready, body: LeaveBody | None = None
+    channel_id: Id, ctx: Ctx, auth: Ready, body: LeaveBody | None = None
 ) -> dict[str, bool]:
     views.flush(ctx)
     with ctx.db.write() as db:
@@ -345,7 +346,7 @@ def leave_channel(
 
 
 @router.post("/channels/{channel_id}/owner")
-def change_owner(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def change_owner(channel_id: Id, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     with ctx.db.write() as db:
         channel = owned_channel(db, channel_id, auth.user_id)
         transfer_owner(ctx, db, channel, body.user_id, auth)
@@ -355,7 +356,7 @@ def change_owner(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> di
 
 
 @router.post("/channels/{channel_id}/remove")
-def remove_member(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def remove_member(channel_id: Id, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     views.flush(ctx)
     with ctx.db.write() as db:
         owned_channel(db, channel_id, auth.user_id)
@@ -381,11 +382,11 @@ def remove_member(channel_id: int, body: MemberBody, ctx: Ctx, auth: Ready) -> d
 
 @router.get("/channels/{channel_id}/messages")
 def list_messages(
-    channel_id: int,
+    channel_id: Id,
     ctx: Ctx,
     auth: Ready,
-    before: Annotated[int | None, Query(ge=1)] = None,
-    after: Annotated[int | None, Query(ge=0)] = None,
+    before: Id | None = None,
+    after: Id | None = None,
 ) -> dict[str, Any]:
     with ctx.db.read() as db:
         member = membership(db, channel_id, auth.user_id)
@@ -404,7 +405,7 @@ def list_messages(
 
 
 @router.post("/channels/{channel_id}/messages", status_code=201)
-def post_message(channel_id: int, body: MessageBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
+def post_message(channel_id: Id, body: MessageBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     text = body.body.replace("\r\n", "\n").replace("\0", "").strip()
     if not text and not body.file_ids:
         raise HTTPException(400, "メッセージを入力してください")
@@ -462,7 +463,7 @@ def post_message(channel_id: int, body: MessageBody, ctx: Ctx, auth: Ready) -> d
 
 
 @router.delete("/messages/{message_id}")
-def delete_message(message_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def delete_message(message_id: Id, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     with ctx.db.write() as db:
         message, _ = visible_message(db, message_id, auth.user_id)
         if message.author_id != auth.user_id or message.kind != "user":
@@ -495,12 +496,12 @@ def delete_message(message_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
 
 
 @router.put("/messages/{message_id}/reactions/{kind}")
-def add_reaction(message_id: int, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def add_reaction(message_id: Id, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     return _react(ctx, auth, message_id, kind, on=True)
 
 
 @router.delete("/messages/{message_id}/reactions/{kind}")
-def remove_reaction(message_id: int, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def remove_reaction(message_id: Id, kind: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     return _react(ctx, auth, message_id, kind, on=False)
 
 
@@ -524,7 +525,7 @@ def _react(ctx: Ctx, auth: Ready, message_id: int, kind: str, *, on: bool) -> di
 
 
 @router.post("/channels/{channel_id}/read")
-def mark_read(channel_id: int, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def mark_read(channel_id: Id, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     with ctx.db.write() as db:
         member = membership(db, channel_id, auth.user_id)
         latest = db.scalar(select(func.max(Message.id)).where(Message.channel_id == channel_id))
@@ -537,7 +538,7 @@ def mark_read(channel_id: int, body: ReadBody, ctx: Ctx, auth: Ready) -> dict[st
 
 
 @router.post("/channels/{channel_id}/close")
-def close_view(channel_id: int, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def close_view(channel_id: Id, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     views.flush(ctx)
     with ctx.db.write() as db:
         views.close(ctx, db, auth.user_id, channel_id, auth.ip)

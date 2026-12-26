@@ -10,7 +10,6 @@ from urllib.parse import quote
 import pytest
 from conftest import MEMBER, Browser, World
 from sqlalchemy import event, select, update
-from sqlalchemy.exc import OperationalError
 
 from app import maintenance, views
 from app.models import Channel, ChannelView, User
@@ -130,7 +129,7 @@ def test_only_new_messages_can_be_fetched(world: World, alice: Browser, bob: Bro
     assert [m["body"] for m in bob.get(url, params={"after": first}).json()["messages"]] == ["2"]
     bob.post(f"/api/channels/{channel}/leave")
     alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
-    shown = bob.get(url, params={"after": 0}).json()["messages"]
+    shown = bob.get(url, params={"after": first}).json()["messages"]
     assert [m["kind"] for m in shown] == ["invited"]
 
 
@@ -553,15 +552,17 @@ def test_deletion_does_not_wait_for_readers(world: World, alice: Browser, bob: B
     assert marker.encode() not in raw
 
 
-def test_database_errors_do_not_contain_content(world: World, alice: Browser, bob: Browser) -> None:
+def test_database_errors_do_not_contain_content(
+    world: World, alice: Browser, bob: Browser, caplog: pytest.LogCaptureFixture
+) -> None:
     channel = world.channel(alice, bob)
     with world.ctx.db.write_engine.connect() as connection:
         pages = connection.exec_driver_sql("PRAGMA page_count").scalar()
         connection.exec_driver_sql(f"PRAGMA max_page_count = {pages}")
-    with pytest.raises(OperationalError) as caught:
-        for _ in range(50):
-            world.post(alice, channel, "患者の情報" * 700)
-    assert "患者の情報" not in str(caught.value)
+    statuses = {world.post(alice, channel, "患者の情報" * 700).status_code for _ in range(50)}
+    assert 500 in statuses
+    assert "OperationalError" in caplog.text
+    assert "患者の情報" not in caplog.text
 
 
 def test_views_are_kept_when_they_cannot_be_stored(

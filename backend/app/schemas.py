@@ -31,7 +31,10 @@ def clean_login_id(value: str) -> str:
 Line50 = Annotated[str, Field(max_length=50), AfterValidator(clean_line)]
 LoginId = Annotated[str, Field(max_length=64), AfterValidator(clean_login_id)]
 RawPassword = Annotated[str, Field(min_length=1, max_length=256)]
-Ids = Annotated[list[int], Field(min_length=1, max_length=100)]
+# SQLiteの整数に収まらない値は、DBに渡す時点で例外になる
+Id = Annotated[int, Field(ge=1, le=2**63 - 1)]
+FileId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+Ids = Annotated[list[Id], Field(min_length=1, max_length=100)]
 
 
 class Body(BaseModel):
@@ -62,7 +65,7 @@ class PasswordBody(Body):
 
 class ChannelBody(Body):
     name: Annotated[str, Field(max_length=50)] = ""
-    member_ids: Annotated[list[int], Field(max_length=499)] = []
+    member_ids: Annotated[list[Id], Field(max_length=499)] = []
 
 
 class RenameBody(Body):
@@ -74,22 +77,22 @@ class InviteBody(Body):
 
 
 class MemberBody(Body):
-    user_id: int
+    user_id: Id
 
 
 class LeaveBody(Body):
     # チャンネル管理者が退出するときの、次の管理者。省略すると自動で選ぶ
-    successor_id: int | None = None
+    successor_id: Id | None = None
 
 
 class MessageBody(Body):
     body: Annotated[str, Field(max_length=4000)] = ""
-    file_ids: Annotated[list[str], Field(max_length=5)] = []
+    file_ids: Annotated[list[FileId], Field(max_length=5)] = []
     client_id: Annotated[str, Field(pattern=r"^[0-9A-Za-z-]{8,36}$")]
 
 
 class ReadBody(Body):
-    message_id: int
+    message_id: Id
 
 
 class TokenIssueBody(Body):

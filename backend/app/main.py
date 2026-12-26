@@ -9,13 +9,17 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Thread
+from traceback import walk_tb
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import maintenance, testdata, views
@@ -28,6 +32,7 @@ from app.hub import READ_INTERVAL
 from app.routers import admin, auth, chat, files
 from app.scanner import Scanner
 from app.syslog import SyslogForwarder
+from app.throttle import RecentlySeen
 from app.workers import limit_short_threads
 
 logger = logging.getLogger("app")
@@ -35,6 +40,7 @@ access = logging.getLogger("access")
 
 # nginxのclient_max_body_sizeと合わせる
 MAX_JSON_BYTES = 32 * 1024
+APP_DIR = f"{Path(__file__).parent}/"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FIELD_NAMES = dict(
     [
@@ -58,10 +64,11 @@ FIELD_NAMES = dict(
 
 
 class GuardMiddleware:
-    """更新系のOriginの検査、本文サイズの制限、応答時間の記録。"""
+    """更新系のOriginの検査、本文サイズの制限、想定外の例外の処理、応答時間の記録。"""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
+        self._reported = RecentlySeen(timedelta(hours=1))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -72,10 +79,12 @@ class GuardMiddleware:
         }
         started = time.monotonic()
         status = 500
+        responding = False
 
         async def send_checked(message: Message) -> None:
-            nonlocal status
+            nonlocal status, responding
             if message["type"] == "http.response.start":
+                responding = True
                 status = message["status"]
                 names = {key.lower() for key, _ in message["headers"]}
                 if b"cache-control" not in names:
@@ -86,7 +95,20 @@ class GuardMiddleware:
             await _error(403, "リクエストの送信元が正しくありません")(scope, receive, send_checked)
         else:
             limited = receive if _is_upload(scope) else _limit_body(receive, MAX_JSON_BYTES)
-            await self.app(scope, limited, send_checked)
+            try:
+                await self.app(scope, limited, send_checked)
+            except Exception as error:
+                if responding:
+                    raise
+                if isinstance(error, ClientDisconnect):
+                    # 利用者が送信を中断しただけなので、nginxと同じ番号で記録する
+                    status = 499
+                else:
+                    # 外に伝えるとuvicornが接続を切り、
+                    # nginxが同じ接続で中継した他の人のPOSTが502になる
+                    self._report(error)
+                    message = "サーバでエラーが起きました。時間をおいてやり直してください"
+                    await _error(500, message)(scope, receive, send_checked)
 
         route = scope.get("route")
         path = getattr(route, "path", "-")
@@ -103,6 +125,22 @@ class GuardMiddleware:
                     }
                 )
             )
+
+    def _report(self, error: Exception) -> None:
+        """繰り返し起きてもログが埋まらないよう、同じ場所のトレースバックは1時間に1回だけ残す。"""
+        # 先頭はこのミドルウェア自身。できるだけ、ライブラリではなくアプリの中の場所を示す
+        frames = [(frame.f_code.co_filename, line) for frame, line in walk_tb(error.__traceback__)]
+        own = [place for place in frames[1:] if place[0].startswith(APP_DIR)]
+        path, line = (own or frames)[-1]
+        kind = type(error).__name__
+        repeated = self._reported.check((line, f"{kind} {path}"), datetime.now(UTC))
+        logger.error(
+            "想定外の例外: %s（%s:%d）",
+            kind,
+            path.removeprefix(APP_DIR),
+            line,
+            exc_info=None if repeated else error,
+        )
 
 
 def _same_origin(headers: dict[str, str]) -> bool:

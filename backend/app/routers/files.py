@@ -20,6 +20,7 @@ from app.deps import Auth, Ctx, Ready
 from app.inspection import Inspection, inspect_safely
 from app.models import StoredFile
 from app.scanner import ScannerUnavailableError
+from app.schemas import FileId, Id
 from app.storage import remove_stored, stored_path
 from app.workers import in_upload_pool
 
@@ -42,7 +43,7 @@ def clean_filename(value: str) -> str:
 
 
 @router.post("/channels/{channel_id}/files", status_code=201)
-async def upload(channel_id: int, request: Request, ctx: Ctx, auth: Ready) -> dict[str, Any]:
+async def upload(channel_id: Id, request: Request, ctx: Ctx, auth: Ready) -> dict[str, Any]:
     settings = ctx.settings
     name = clean_filename(request.headers.get("x-file-name", ""))
     declared = request.headers.get("content-length", "")
@@ -171,7 +172,7 @@ def _readable(db: Session, file_id: str, user_id: int) -> StoredFile:
 
 @router.get("/files/{file_id}")
 def download(
-    file_id: str, request: Request, ctx: Ctx, auth: Ready, inline: bool = False
+    file_id: FileId, request: Request, ctx: Ctx, auth: Ready, inline: bool = False
 ) -> Response:
     """判定だけを行い、送信はnginxに任せる。"""
     with ctx.db.read() as db:
@@ -219,7 +220,7 @@ def download(
 
 
 @router.delete("/files/{file_id}")
-def discard(file_id: str, ctx: Ctx, auth: Ready) -> dict[str, bool]:
+def discard(file_id: FileId, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     """投稿する前に取り消したファイルを削除する。"""
     with ctx.db.write() as db:
         file = _readable(db, file_id, auth.user_id)

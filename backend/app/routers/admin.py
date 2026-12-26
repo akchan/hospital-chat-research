@@ -7,7 +7,7 @@ import io
 import json
 import unicodedata
 from collections.abc import Callable, Iterable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -24,6 +24,7 @@ from app.schemas import (
     AdminFlagBody,
     ConfirmationBody,
     DecideBody,
+    Id,
     ProfileBody,
     TokenIssueBody,
 )
@@ -115,7 +116,7 @@ def issue_tokens(body: TokenIssueBody, ctx: Ctx, auth: Admin) -> dict[str, Any]:
 
 
 @router.post("/token-batches/{batch_id}/revoke")
-def revoke_batch(batch_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def revoke_batch(batch_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     with ctx.db.write() as db:
         batch = db.get(TokenBatch, batch_id)
         if batch is None:
@@ -300,7 +301,7 @@ def _keep_one_admin(db: Session, user: User) -> None:
 
 
 @router.post("/users/{user_id}/suspend")
-def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def suspend(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         _keep_one_admin(db, user)
         user.status = "suspended"
@@ -317,7 +318,7 @@ def suspend(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 
 
 @router.post("/users/{user_id}/resume")
-def resume(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def resume(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.status = "approved"
         # 停止時に退出させる前のバージョンで停止した人は、参加したままになっている
@@ -331,7 +332,7 @@ def resume(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 
 
 @router.patch("/users/{user_id}")
-def update_profile(user_id: int, body: ProfileBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def update_profile(user_id: Id, body: ProfileBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.display_name = body.display_name
         user.department = body.department
@@ -341,7 +342,7 @@ def update_profile(user_id: int, body: ProfileBody, ctx: Ctx, auth: Admin) -> di
 
 
 @router.post("/users/{user_id}/admin")
-def set_admin(user_id: int, body: AdminFlagBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def set_admin(user_id: Id, body: AdminFlagBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         if not body.is_admin:
             _keep_one_admin(db, user)
@@ -352,7 +353,7 @@ def set_admin(user_id: int, body: AdminFlagBody, ctx: Ctx, auth: Admin) -> dict[
 
 
 @router.post("/users/{user_id}/unlock")
-def unlock(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def unlock(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.locked_until = None
         user.failed_count = 0
@@ -362,7 +363,7 @@ def unlock(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 
 
 @router.post("/users/{user_id}/logout-all")
-def logout_user(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def logout_user(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     _change(ctx, auth, user_id, "logout.all", lambda db, user: end_sessions(db, user.id))
     ctx.hub.close(user_id=user_id)
     return {"ok": True}
@@ -370,7 +371,7 @@ def logout_user(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 
 @router.post("/users/{user_id}/reset-password")
 @uses_password_hash
-def reset_password(user_id: int, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, str]:
+def reset_password(user_id: Id, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, str]:
     password = security.new_temp_password()
     password_hash = security.hash_password(password)
     expires = ctx.now() + ctx.settings.temp_password_ttl
@@ -389,7 +390,7 @@ def reset_password(user_id: int, body: ConfirmationBody, ctx: Ctx, auth: Admin) 
 
 
 @router.post("/users/{user_id}/reset-totp")
-def reset_totp(user_id: int, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+def reset_totp(user_id: Id, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         user.totp_secret = None
         user.totp_last_step = 0
@@ -401,7 +402,7 @@ def reset_totp(user_id: int, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> d
 
 
 @router.get("/users/{user_id}/channel-count")
-def channel_count(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
+def channel_count(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, int]:
     with ctx.db.read() as db:
         count = db.scalar(
             select(func.count()).where(Membership.user_id == user_id, Membership.left_at.is_(None))
@@ -410,7 +411,7 @@ def channel_count(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
 
 
 @router.post("/users/{user_id}/leave-all")
-def leave_all(user_id: int, ctx: Ctx, auth: Admin) -> dict[str, int]:
+def leave_all(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, int]:
     views.flush(ctx)
     with ctx.db.write() as db:
         user = db.get(User, user_id)
@@ -475,7 +476,10 @@ def _audit_filter(
 def _aware(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise HTTPException(400, "日時にはタイムゾーンが必要です")
-    return value
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        raise HTTPException(400, "日時の指定が正しくありません") from error
 
 
 def _audit_rows(
