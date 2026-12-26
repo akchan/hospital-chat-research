@@ -10,7 +10,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import delete, func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -52,6 +52,8 @@ router = APIRouter(prefix="/api")
 PAGE = 50
 USER_PAGE = 20
 HEARTBEAT = 15
+# 画面では99件を超えると「99+」と表示する。何万件も放置されていても、数えるのはここまでにする
+MAX_UNREAD = 100
 
 
 def like_pattern(value: str) -> str:
@@ -102,70 +104,58 @@ def search_users(
 
 @router.get("/channels")
 def list_channels(ctx: Ctx, auth: Ready) -> list[dict[str, Any]]:
+    member = aliased(Membership)
+    # 未読は自分の投稿、削除済み、参加前のものを除いて数える
+    unread = (
+        select(literal(1))
+        .where(
+            Message.channel_id == Channel.id,
+            Message.id > Membership.last_read_id,
+            Message.id >= Membership.visible_from,
+            Message.kind == "user",
+            Message.deleted_at.is_(None),
+            Message.author_id != auth.user_id,
+        )
+        .limit(MAX_UNREAD)
+        .correlate(Channel, Membership)
+        .subquery()
+    )
+    member_count = select(func.count()).where(
+        member.channel_id == Channel.id, member.left_at.is_(None)
+    )
+    last_at = (
+        select(Message.created_at)
+        .where(Message.channel_id == Channel.id)
+        .order_by(Message.id.desc())
+        .limit(1)
+    )
     with ctx.db.read() as db:
         rows = db.execute(
-            select(Channel, Membership)
+            select(
+                Channel.id,
+                Channel.name,
+                Membership.last_read_id,
+                select(func.count()).select_from(unread).scalar_subquery(),
+                member_count.correlate(Channel).scalar_subquery(),
+                last_at.correlate(Channel).scalar_subquery(),
+            )
             .join(Membership, Membership.channel_id == Channel.id)
             .where(Membership.user_id == auth.user_id, Membership.left_at.is_(None))
         ).all()
-        channel_ids = [channel.id for channel, _ in rows]
-        # 未読は自分の投稿、削除済み、参加前のものを除いて数える
-        unread = {
-            channel_id: count
-            for channel_id, count in db.execute(
-                select(Message.channel_id, func.count())
-                .join(
-                    Membership,
-                    and_(
-                        Membership.channel_id == Message.channel_id,
-                        Membership.user_id == auth.user_id,
-                        Membership.left_at.is_(None),
-                    ),
-                )
-                .where(
-                    Message.id > Membership.last_read_id,
-                    Message.id >= Membership.visible_from,
-                    Message.kind == "user",
-                    Message.deleted_at.is_(None),
-                    Message.author_id != auth.user_id,
-                )
-                .group_by(Message.channel_id)
-            )
-        }
-        latest = {
-            channel_id: at
-            for channel_id, at in db.execute(
-                select(Message.channel_id, Message.created_at).where(
-                    Message.id.in_(
-                        select(func.max(Message.id))
-                        .where(Message.channel_id.in_(channel_ids))
-                        .group_by(Message.channel_id)
-                    )
-                )
-            )
-        }
-        counts = {
-            channel_id: count
-            for channel_id, count in db.execute(
-                select(Membership.channel_id, func.count())
-                .where(Membership.channel_id.in_(channel_ids), Membership.left_at.is_(None))
-                .group_by(Membership.channel_id)
-            )
-        }
-        unnamed = [channel.id for channel, _ in rows if channel.name is None]
+        unnamed = [channel_id for channel_id, name, *_ in rows if name is None]
         names = _first_names(db, unnamed, auth.user_id)
     result = [
         {
-            "id": channel.id,
-            "name": channel.name,
-            "title": channel.name or _title(names.get(channel.id, []), counts[channel.id]),
-            "member_count": counts[channel.id],
-            "unread": unread.get(channel.id, 0),
+            "id": channel_id,
+            "name": name,
+            "title": name or _title(names.get(channel_id, []), members),
+            "member_count": members,
+            "unread": waiting,
             # 招待されてから、まだ1度も開いていない
-            "is_new": member.last_read_id == 0,
-            "last_at": latest[channel.id].isoformat(),
+            "is_new": last_read_id == 0,
+            "last_at": at.isoformat(),
         }
-        for channel, member in rows
+        for channel_id, name, last_read_id, waiting, members, at in rows
     ]
     return sorted(result, key=lambda item: str(item["last_at"]), reverse=True)
 

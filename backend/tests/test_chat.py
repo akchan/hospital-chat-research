@@ -12,7 +12,8 @@ from conftest import MEMBER, Browser, World
 from sqlalchemy import event, select, update
 
 from app import maintenance, views
-from app.models import Channel, ChannelView, User
+from app.models import Channel, ChannelView, Message, User
+from app.routers.chat import MAX_UNREAD
 from app.throttle import Quota
 
 ALICE, CAROL = "alice", "carol"
@@ -190,6 +191,22 @@ def test_read_count_and_unread(world: World, alice: Browser, bob: Browser) -> No
     # 投稿者自身は数えない
     assert messages(alice, channel)[0]["read_count"] == 1
     assert bob.get("/api/channels").json()[0]["unread"] == 0
+
+
+def test_unread_count_stops_at_the_limit(world: World, alice: Browser, bob: Browser) -> None:
+    channel = world.channel(alice, bob)
+    with world.ctx.db.write() as db:
+        db.add_all(
+            Message(
+                channel_id=channel,
+                author_id=alice.user_id,
+                kind="user",
+                body="連絡",
+                created_at=world.ctx.now(),
+            )
+            for _ in range(MAX_UNREAD + 5)
+        )
+    assert bob.get("/api/channels").json()[0]["unread"] == MAX_UNREAD
 
 
 def test_read_position_cannot_exceed_latest(world: World, alice: Browser, bob: Browser) -> None:

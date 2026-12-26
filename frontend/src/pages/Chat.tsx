@@ -72,7 +72,7 @@ export function ChatPage({ me }: { me: Me }) {
                 <span className="flex-1">{channel.member_count}人</span>
                 {channel.unread > 0 && (
                   <span
-                    aria-label={`未読${channel.unread}件`}
+                    aria-label={channel.unread > 99 ? "未読100件以上" : `未読${channel.unread}件`}
                     className="min-w-5 rounded-full bg-primary px-1.5 text-center leading-5 font-semibold text-white"
                   >
                     {channel.unread > 99 ? "99+" : channel.unread}
