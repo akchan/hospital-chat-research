@@ -277,11 +277,13 @@ docker volume rm hospital-chat_clamav_db
 
 依存パッケージとイメージのバージョンは固定しています。月に1度は `scripts/check.sh` で既知の脆弱性を調べ、見つかったら更新します。使っているソフトウェアの一覧は、`scripts/sbom.sh` で出力できます。
 
-ClamAVのイメージは `scripts/check.sh` の検査の対象外です。月に1度、[配布元](https://hub.docker.com/r/clamav/clamav/tags)に新しいイメージがないかを確認し、`compose.yaml` のタグとダイジェストを更新します。
+`scripts/check.sh` が調べるのはPythonとnpmのパッケージだけで、イメージは対象外です。月に1度、[ClamAV](https://hub.docker.com/r/clamav/clamav/tags)、[nginx](https://hub.docker.com/r/nginxinc/nginx-unprivileged/tags)、[Python](https://hub.docker.com/_/python/tags)、[Node.js](https://hub.docker.com/_/node/tags) の新しいイメージがないかを確認し、`compose.yaml`、`nginx/Dockerfile`、`backend/Dockerfile` を更新します。
+
+ClamAVのイメージに入っているlibxml2は、`scripts/sbom.sh` の一覧には出ません。脆弱性が公表されたときは、`docker compose exec clamav sh -c 'ls /usr/lib/libxml2.so.*'` でバージョンを調べます（`16.1.4` は2.15.4を表します）。
 
 ## 7. 設定
 
-`.env.example` に、変更できる項目をまとめています。変更後は `docker compose up --detach --wait` を実行します。
+`.env.example` に、変更できる項目をまとめています。変更後は `docker compose up --detach --wait` を実行します。`nginx/nginx.conf` はイメージに入っているため、変更後は `--build` も付けます。
 
 ### 7.1 監査ログの転送
 
@@ -324,6 +326,7 @@ sudo iptables -I DOCKER-USER -p tcp --syn -m conntrack --ctorigdstport 8080 --ct
 ```
 
 - 8080は、`HTTP_PORT` で公開しているポートに合わせます。
+- 多くの人が同じIPアドレスになる場合は、200も引き上げます。1つのブラウザが最大6本の接続を使います。
 - サーバを再起動すると規則はなくなります。OSの起動時に、Dockerの後で実行されるように登録します。
 - 前段にプロキシを置く場合は、プロキシの側で制限します。すべての接続がプロキシのIPアドレスから来るため、この規則を入れると全員が制限を受けます。
 
@@ -336,6 +339,6 @@ edge=br-$(docker network inspect --format '{{slice .Id 0 12}}' hospital-chat_edg
 sudo iptables -I DOCKER-USER -i "$edge" -m conntrack --ctstate NEW -j REJECT
 ```
 
-- サーバを再起動すると規則はなくなります。`docker compose down` の後に起動した場合も、ネットワークの名前が変わります。どちらの場合も入れ直します。
+- サーバを再起動すると規則はなくなります。`docker compose down` の後に起動した場合も、規則に書いたインターフェースの名前（`br-` で始まるもの）が変わります。どちらの場合も入れ直します。
 - syslogへの転送を使う場合は、ネットワーク名を `hospital-chat_syslog` に替え、`-i` の後に `! -d 転送先のIPアドレス` を足した規則も入れます。
 - コンテナからサーバ自身への接続は、このチェーンを通りません。SSHなどサーバで動くサービスは、`INPUT` チェーンで接続元を管理用の端末に限ります。
