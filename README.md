@@ -20,7 +20,7 @@
 - DockerとDocker Compose（Docker Desktop、またはLinuxのDocker Engine）
 - 本番のサーバは、CPUがx86-64（amd64）のもの。ClamAVのイメージがamd64だけのため、Apple SiliconのMacでは、ウイルス検査だけがエミュレーションで動きます
 - Dockerに割り当てるメモリ 6GB以上（ウイルス検査だけで3〜4GBを使います）
-- ディスクの空き 10GB以上（空きが5GBを下回ると、ファイルのアップロードを断ります）
+- ディスクの空き 10GB以上（空きが5GBを下回ると、ファイルのアップロードを断ります。バックアップに必要な容量は[運用手順書](docs/operations.md)の3.1）
 - イメージの取得とビルドのためのインターネット接続
 
 PythonやNode.jsをインストールする必要はありません。

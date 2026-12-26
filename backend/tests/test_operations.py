@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import errno
 import os
 import re
+import shutil
 from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from conftest import MEMBER, FakeClock, FakeScanner, World
@@ -78,6 +82,73 @@ def test_old_backups_are_rotated(world: World) -> None:
         world.clock.advance(minutes=1)
         names.append(backup.backup(settings, world.ctx.now()).name)
     assert [p.name for p in backup.list_backups(settings)] == names[2:]
+
+
+def test_backup_needs_free_space(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"x" * 300_000)
+    wal = settings.db_path.with_name(f"{settings.db_path.name}-wal")
+    assert wal.stat().st_size > 0
+    data = settings.db_path.stat().st_size + wal.stat().st_size + 300_000
+    settings = replace(settings, min_free_bytes=1_000_000)
+
+    usage = shutil.disk_usage(settings.data_dir)
+    free = data + settings.min_free_bytes - 1
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: usage._replace(free=free))
+    with pytest.raises(backup.BackupError, match=r"必要 \d+MB、空き \d+MB"):
+        backup.backup(settings, world.ctx.now())
+    assert list(settings.backup_dir.glob("backup-*")) == []
+    free += 1
+    backup.backup(settings, world.ctx.now())
+
+
+@pytest.mark.parametrize(
+    ("cause", "raised"),
+    [
+        (OSError(errno.ENOSPC, "No space left on device"), backup.BackupError),
+        (KeyboardInterrupt(), KeyboardInterrupt),
+    ],
+)
+def test_failed_backup_leaves_nothing(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: BaseException,
+    raised: type[BaseException],
+) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"content")
+
+    def copyfile(source: Path, target: Path) -> None:
+        target.write_bytes(b"cont")
+        raise cause
+
+    monkeypatch.setattr(shutil, "copyfile", copyfile)
+    with pytest.raises(raised):
+        backup.backup(settings, world.ctx.now())
+    assert list(settings.backup_dir.glob("backup-*")) == []
+
+
+def test_leftovers_are_removed_but_not_a_running_backup(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"content")
+    leftover = settings.backup_dir / "backup-20260101T000000Z.partial"
+    (leftover / "files").mkdir(parents=True)
+    now, copyfile = world.ctx.now(), shutil.copyfile
+
+    def start_another(source: Path, target: Path) -> None:
+        with pytest.raises(backup.BackupError, match="実行中"):
+            backup.backup(settings, now + timedelta(minutes=1))
+        copyfile(source, target)
+
+    monkeypatch.setattr(shutil, "copyfile", start_another)
+    path = backup.backup(settings, now)
+    assert not leftover.exists()
+    assert list(settings.backup_dir.glob("backup-*")) == backup.list_backups(settings) == [path]
 
 
 def test_recover_admin(world: World, capsys: pytest.CaptureFixture[str]) -> None:

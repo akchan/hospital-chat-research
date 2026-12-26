@@ -40,7 +40,7 @@ docker compose logs --since 24h api      # 警告とディスクの空き
 
 - 管理画面の「監査ログ」を「要確認」で絞り込み、毎日確認します。ログイン制限の発動、管理者権限の付与、パスワードのリセット、大量ダウンロード、ウイルスの検出などが表示されます。
 - ウイルスの定義が更新されているかを、`docker compose logs --since 24h clamav-updater` で確認します。
-- ディスクの空きは、5分ごとにapiのログに出ます。設定値（初期値5GB）を下回ると警告になり、アップロードだけが拒否されます。
+- ディスクの空きは、5分ごとにapiのログに出ます。設定値（初期値5GB）を下回ると警告になり、アップロードが拒否されます。バックアップも、取得するとこの値を下回る場合は始まりません。
 
 ## 3. バックアップ
 
@@ -58,6 +58,20 @@ docker compose exec -T api python -m app.cli list-backups
 ```cron
 0 2 * * * cd /opt/hospital-chat && docker compose exec -T api python -m app.cli backup || logger -p user.err "hospital-chat backup failed"
 ```
+
+古い世代は、新しい世代が完成してから削除します。保存先には、DBと添付ファイルの合計の「残す世代数+1」倍（初期設定では8倍）に、`MIN_FREE_MB`（初期値5GB）を加えた容量が必要です。足りなければ `BACKUP_KEEP` を減らすか、別のディスクに置きます（3.5）。
+
+`BACKUP_KEEP` を減らしても、超えた分が削除されるのは次の取得が成功した後です。空きが足りずに取得できない場合は、3.2で保管済みの古い世代を手動で削除します。
+
+```sh
+docker compose exec -T api rm -r /backups/backup-20270101T170000Z
+```
+
+失敗すると理由を表示し、0以外の終了コードで終わります。途中まで作ったものは削除し、以前の世代は残します。
+
+- 空きが、DBと添付ファイルの合計に `MIN_FREE_MB` を加えた量より少ないときは、写し始める前に終わり、必要量と空きを表示します。
+- 別のバックアップが実行中のときは、後から実行した方が失敗します。
+- 強制終了などで `.partial` の付いたフォルダが残った場合は、次の実行時に削除します。
 
 ### 3.2 別の場所への保管
 
@@ -122,6 +136,32 @@ docker compose run --rm --no-deps --user root --cap-add CHOWN --cap-add DAC_OVER
 この後は、上の手順2から進めます。元のDBがないため、復元前との違いは表示されません。バックアップを取得した後に停止した職員がいれば、再開した直後に停止し直します。
 
 年に1度は、本番とは別のサーバで復元の訓練を行います。
+
+### 3.5 別のディスクに置く
+
+`backups` ボリュームは、初期設定ではDBと同じディスクにあります。別のディスク（例では `/mnt/backup-disk`）に置く場合は、中にフォルダを作り、`compose.override.yaml` で指定します。
+
+```sh
+sudo install -d -m 700 -o 10001 -g 10001 /mnt/backup-disk/hospital-chat
+```
+
+```yaml
+volumes:
+  backups:
+    driver_opts: { type: none, o: bind, device: /mnt/backup-disk/hospital-chat }
+```
+
+すでに運用している場合は、`compose.override.yaml` を作る前に、これまでのバックアップを移してボリュームを削除します。`down` から再開までの間は利用できません。
+
+```sh
+sudo docker compose cp api:/backups/. /mnt/backup-disk/hospital-chat/
+sudo chown -R 10001:10001 /mnt/backup-disk/hospital-chat
+sudo ls /mnt/backup-disk/hospital-chat    # 全世代が写っていること
+docker compose down
+docker volume rm hospital-chat_backups
+```
+
+どちらの場合も、最後に `docker compose up --detach --wait` を実行します。ディスクがマウントされていないと、apiは起動しません。同じサーバの中にあるため、3.2の保管も続けます。
 
 ## 4. アカウントの管理
 

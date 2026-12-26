@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
 import sqlite3
 from collections import Counter
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +17,8 @@ from app.config import Settings
 
 PREFIX = "backup-"
 DB_NAME = "chat.sqlite3"
+LOCK_NAME = ".lock"
+MB = 1024 * 1024
 
 
 class BackupError(Exception):
@@ -43,16 +47,59 @@ def _check_files(db_path: Path, directory: Path) -> int:
     return len(files)
 
 
+@contextmanager
+def _lock(directory: Path) -> Iterator[None]:
+    """cronと手動の実行が重なったとき、作成中のものを後から始めた側に削除させない。"""
+    with (directory / LOCK_NAME).open("w") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BackupError("別のバックアップが実行中です") from error
+        yield
+
+
+def _check_space(settings: Settings) -> None:
+    """保存先がDBと同じディスクでも、アプリの書き込みに使う空きを残せる場合だけ始める。"""
+    wal = settings.db_path.with_name(f"{settings.db_path.name}-wal")
+    needed = settings.min_free_bytes + settings.db_path.stat().st_size
+    needed += wal.stat().st_size if wal.exists() else 0
+    needed += sum(size for _, size in _stored_files(settings.db_path))
+    free = shutil.disk_usage(settings.backup_dir).free
+    if free < needed:
+        raise BackupError(
+            "空き容量が足りないため、バックアップを始めませんでした"
+            f"（必要 {-(-needed // MB)}MB、空き {free // MB}MB）"
+        )
+
+
 def backup(settings: Settings, now: datetime) -> Path:
     """稼働中でも実行できる。完成するまでは別名で書き、途中のものを復元に使わせない。"""
     os.umask(0o077)
-    settings.backup_dir.mkdir(parents=True, exist_ok=True)
-    settings.backup_dir.chmod(0o700)
-    destination = settings.backup_dir / f"{PREFIX}{now:%Y%m%dT%H%M%SZ}"
-    working = destination.with_name(f"{destination.name}.partial")
-    if destination.exists():
-        raise BackupError(f"同じ名前のバックアップがあります: {destination.name}")
-    shutil.rmtree(working, ignore_errors=True)
+    try:
+        settings.backup_dir.mkdir(parents=True, exist_ok=True)
+        settings.backup_dir.chmod(0o700)
+        with _lock(settings.backup_dir):
+            # 強制終了で残ったもの。空きを調べる前に削除しないと、容量不足から回復できない
+            for leftover in settings.backup_dir.glob(f"{PREFIX}*.partial"):
+                shutil.rmtree(leftover)
+            destination = settings.backup_dir / f"{PREFIX}{now:%Y%m%dT%H%M%SZ}"
+            if destination.exists():
+                raise BackupError(f"同じ名前のバックアップがあります: {destination.name}")
+            _check_space(settings)
+            working = destination.with_name(f"{destination.name}.partial")
+            try:
+                _copy(settings, working, now)
+                os.replace(working, destination)
+            except BaseException:
+                shutil.rmtree(working, ignore_errors=True)
+                raise
+            _rotate(settings)
+    except (OSError, sqlite3.Error) as error:
+        raise BackupError(f"バックアップに失敗しました: {error}") from error
+    return destination
+
+
+def _copy(settings: Settings, working: Path, now: datetime) -> None:
     (working / "files").mkdir(parents=True)
     copy = working / DB_NAME
     with (
@@ -75,9 +122,6 @@ def backup(settings: Settings, now: datetime) -> Path:
     (working / "manifest.json").write_text(
         json.dumps({"created_at": now.isoformat(), "files": count, "deleted_meanwhile": missing})
     )
-    os.replace(working, destination)
-    _rotate(settings)
-    return destination
 
 
 def list_backups(settings: Settings) -> list[Path]:
