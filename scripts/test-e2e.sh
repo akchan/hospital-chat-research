@@ -19,13 +19,13 @@ reset() {
 mkdir -p e2e/playwright-report e2e/screenshots
 reset
 compose build --quiet
-compose up --detach --wait nginx clamav
+compose up --detach --wait nginx clamav inspector
 FIRST_ADMIN_PASSWORD=$(compose logs --no-log-prefix api | sed -n 's/.*仮パスワード *: *//p')
 export FIRST_ADMIN_PASSWORD
 
 status=0
 compose run --rm --no-deps playwright npx playwright test "$@" || status=$?
-[ "$status" -eq 0 ] || compose logs --tail 60 api nginx clamav
+[ "$status" -eq 0 ] || compose logs --tail 60 api nginx clamav inspector
 reset
 compose down >/dev/null 2>&1
 exit "$status"

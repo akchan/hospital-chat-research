@@ -17,7 +17,8 @@ from app import audit
 from app.channels import NOT_FOUND, file_dict, membership
 from app.context import Context
 from app.deps import Auth, Ctx, Ready
-from app.inspection import Inspection, inspect_safely
+from app.inspection import Inspection
+from app.inspector import InspectorUnavailableError
 from app.models import StoredFile
 from app.scanner import ScannerUnavailableError
 from app.schemas import FileId, Id
@@ -27,6 +28,7 @@ from app.workers import in_upload_pool
 router = APIRouter(prefix="/api")
 
 SCAN_UNAVAILABLE = "ウイルス検査が動いていないため、ファイルを受け付けられません"
+INSPECTOR_UNAVAILABLE = "ファイル形式の判定が動いていないため、ファイルを受け付けられません"
 
 
 def clean_filename(value: str) -> str:
@@ -118,7 +120,10 @@ def _accept(
                 size=size,
             )
         raise HTTPException(422, "ウイルスが検出されたため、受け付けませんでした")
-    found = inspect_safely(temporary, name)
+    try:
+        found = ctx.inspector.inspect(temporary, name)
+    except InspectorUnavailableError as error:
+        raise HTTPException(503, INSPECTOR_UNAVAILABLE) from error
     if result.verdict != "clean":
         found = Inspection(warning=found.warning or result.verdict)
     destination = stored_path(ctx.settings, storage_name)

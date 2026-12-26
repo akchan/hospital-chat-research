@@ -10,6 +10,7 @@ flowchart LR
     subgraph host[院内サーバ]
         nginx["nginx<br>画面の配信と中継"] -- "/api/" --> api["api<br>FastAPI（1プロセス）"]
         api -- ファイルの検査 --> clamav["clamav<br>外部と通信できない"]
+        api -- "形式の判定（UNIXソケット）" --> inspector["inspector<br>ネットワークなし"]
         updater[clamav-updater] -- 定義ファイル --> clamav
         api --- db[("db<br>SQLite")]
         api --- files[("files<br>添付ファイル")]
@@ -30,17 +31,19 @@ flowchart LR
 | `keys` | 二要素認証の秘密鍵を暗号化する鍵 | 全員が二要素認証を登録し直す |
 | `backups` | バックアップ | 別の場所に写したものを使う |
 | `clamav_data` | ウイルスの定義ファイル | 自動で取得し直す |
+| `inspector` | apiとinspectorをつなぐソケット（メモリ上） | 起動時に作り直す |
 
 ## 2. 日常の確認
 
 ```sh
-docker compose ps                        # 4つとも healthy であること
+docker compose ps                        # 5つとも healthy であること
 docker compose logs --since 24h api      # 警告とディスクの空き
 ```
 
 - 管理画面の「監査ログ」を「要確認」で絞り込み、毎日確認します。ログイン制限の発動、管理者権限の付与、パスワードのリセット、大量ダウンロード、ウイルスの検出などが表示されます。
 - `api` のログに「想定外の例外」があれば、アプリの不具合の可能性があります。例外の種類と発生箇所が書かれています。トレースバックは同じ箇所につき1時間に1回だけ出るため、見当たらなければさかのぼって探します。
 - ウイルスの定義が更新されているかを、`docker compose logs --since 24h clamav-updater` で確認します。
+- `clamav` か `inspector` が `unhealthy` の場合や止まっている場合は、アップロードだけが拒否されます。`docker compose restart inspector` のように、そのコンテナを再起動します。
 - ディスクの空きは、5分ごとにapiのログに出ます。設定値（初期値5GB）を下回ると警告になり、アップロードが拒否されます。バックアップも、取得するとこの値を下回る場合は始まりません。
 
 ## 3. バックアップ

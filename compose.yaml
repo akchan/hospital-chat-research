@@ -35,8 +35,8 @@ services:
   api:
     <<: *hardening
     build: { context: ., dockerfile: backend/Dockerfile }
-    # 添付ファイルの判定（1件768MBまで）が重なっても、ホスト全体には影響させない
-    mem_limit: 3g
+    # 監査ログのCSV出力（10万件まで）が2件重なり、ログインも集中すると、750MBほど使う
+    mem_limit: 1280m
     networks: [web, scan]
     tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700"]
     volumes:
@@ -44,6 +44,7 @@ services:
       - files:/data/files
       - keys:/keys
       - backups:/backups
+      - inspector:/run/inspector:ro
     environment:
       INITIAL_ADMIN_ID: ${INITIAL_ADMIN_ID:-admin}
       TOTP_REQUIRED: ${TOTP_REQUIRED:-true}
@@ -59,6 +60,25 @@ services:
       SYSLOG_PORT: ${SYSLOG_PORT:-6514}
       SYSLOG_PROTOCOL: ${SYSLOG_PROTOCOL:-tls}
       SYSLOG_CA_FILE: ${SYSLOG_CA_FILE:-}
+
+  # 添付ファイルの形式を判定する。画像や音声のライブラリに脆弱性があっても影響が及ばないよう、
+  # ネットワークにつながず、DB、添付ファイル、鍵、バックアップを載せない（ADR-0004）
+  inspector:
+    <<: *hardening
+    build: { context: ., dockerfile: backend/Dockerfile }
+    command: ["python", "-m", "app.inspector"]
+    init: true
+    # 判定（1件768MBまで）と/tmpのファイル（1件50MBまで）が2件ずつ重なっても収まる大きさ
+    mem_limit: 1792m
+    network_mode: none
+    tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700,size=128m"]
+    volumes: ["inspector:/run/inspector"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from app.inspector import check; check()"]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+      start_period: 30s
 
   clamav:
     <<: *clamav
@@ -108,3 +128,9 @@ volumes:
   keys:
   backups:
   clamav_data:
+  # apiとinspectorをつなぐUNIXソケットだけを置く
+  inspector:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=10001,gid=10001,mode=0700,size=1m,noexec,nosuid,nodev

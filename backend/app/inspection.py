@@ -2,6 +2,7 @@
 
 細工されたファイルは、展開後の大きさや計算量でサーバを停止させることがある。
 そのため、メモリと時間を制限した別のプロセスで判定する（python -m app.inspection）。
+画像や音声のライブラリに脆弱性があっても、DBや鍵に触れられないよう、別のコンテナで動かす（app.inspector）。
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from threading import BoundedSemaphore
 
 import mutagen
 from mutagen.flac import FLAC
@@ -73,29 +73,48 @@ class Inspection:
     warning: str | None = None
 
 
+UNSCANNABLE = Inspection(warning="unscannable")
+# 判定の結果として受け入れる組み合わせ
+RESULTS = {
+    Inspection(),
+    Inspection(warning="executable"),
+    Inspection(warning="macro"),
+    UNSCANNABLE,
+    *(Inspection(preview_type=value) for value in (*IMAGE_TYPES.values(), *AUDIO_TYPES.values())),
+}
+MAX_REPLY = 1024
+
 MEMORY_LIMIT = 768 * 1024 * 1024
 CPU_SECONDS = 5
-# 同時に判定する数。メモリの合計が、コンテナの上限（compose.yamlのmem_limit）に収まるようにする
-_slots = BoundedSemaphore(2)
 WALL_SECONDS = 15
+
+
+def parse_reply(reply: bytes) -> Inspection:
+    """判定した側が乗っ取られた場合に備え、決められた結果だけを受け入れる。"""
+    if len(reply) > MAX_REPLY:
+        return UNSCANNABLE
+    try:
+        found = Inspection(**json.loads(reply))
+        return found if found in RESULTS else UNSCANNABLE
+    except (ValueError, TypeError, RecursionError):
+        return UNSCANNABLE
 
 
 def inspect_safely(path: Path, name: str) -> Inspection:
     """制限を超えたら、中身を検査できないファイルとして扱う。"""
     try:
-        with _slots:
-            done = subprocess.run(  # noqa: S603
-                [sys.executable, "-m", "app.inspection", str(path)],
-                input=name.encode(),
-                capture_output=True,
-                timeout=WALL_SECONDS,
-                check=True,
-                cwd=Path(__file__).parent.parent,
-                env={"PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"},
-            )
-        return Inspection(**json.loads(done.stdout))
-    except (subprocess.SubprocessError, ValueError, TypeError):
-        return Inspection(warning="unscannable")
+        done = subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "app.inspection", str(path)],
+            input=name.encode(),
+            capture_output=True,
+            timeout=WALL_SECONDS,
+            check=True,
+            cwd=Path(__file__).parent.parent,
+            env={"PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"},
+        )
+    except subprocess.SubprocessError:
+        return UNSCANNABLE
+    return parse_reply(done.stdout)
 
 
 def main() -> None:
@@ -104,7 +123,7 @@ def main() -> None:
     # macOSではメモリの上限を設定できない。本番のLinuxでは必ず設定される
     with contextlib.suppress(ValueError):
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
-    # メモリが足りなくなったときは、API本体ではなくこのプロセスを終了させる
+    # メモリが足りなくなったときは、判定を受け付ける側ではなくこのプロセスを終了させる
     with contextlib.suppress(OSError):
         Path("/proc/self/oom_score_adj").write_text("1000")
     found = inspect(Path(sys.argv[1]), sys.stdin.buffer.read().decode())

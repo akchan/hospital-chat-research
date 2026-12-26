@@ -16,6 +16,7 @@ from app.config import Settings
 from app.context import Context
 from app.db import Database
 from app.hub import Hub
+from app.inspector import Inspector, SocketInspector
 from app.models import User
 from app.scanner import ClamdScanner, Scanner
 from app.schemas import clean_login_id
@@ -37,7 +38,11 @@ def migrate(db: Database) -> None:
 
 
 def build_context(
-    settings: Settings, *, clock: Clock | None = None, scanner: Scanner | None = None
+    settings: Settings,
+    *,
+    clock: Clock | None = None,
+    scanner: Scanner | None = None,
+    inspector: Inspector | None = None,
 ) -> Context:
     storage.prepare(settings)
     db = Database(settings.db_path)
@@ -52,6 +57,7 @@ def build_context(
         box=security.SecretBox(key),
         hub=Hub(),
         scanner=scanner or ClamdScanner(settings.clamav_host, settings.clamav_port),
+        inspector=inspector or SocketInspector(),
         login_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         password_checks=FailureThrottle(20, settings.lock_duration),

@@ -18,3 +18,4 @@ services:
     depends_on:
       nginx: { condition: service_healthy }
       clamav: { condition: service_healthy }
+      inspector: { condition: service_healthy }

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 CHUNK = 64 * 1024
+MAX_REPLY = 4096
 
 
 class ScannerUnavailableError(Exception):
@@ -61,6 +62,8 @@ class ClamdScanner:
                     if not part:
                         break
                     reply += part
+                    if len(reply) > MAX_REPLY:
+                        raise ScannerUnavailableError("clamdの応答が長すぎます")
         except OSError as error:
             raise ScannerUnavailableError(str(error)) from error
         return parse_reply(reply.rstrip(b"\0").decode("utf-8", "replace"))

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import os
+import socket
+import subprocess
 import sys
 import time
 import zipfile
 import zlib
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import pytest
@@ -18,10 +23,11 @@ from PIL import Image
 
 from app import maintenance, storage
 from app.config import Settings
-from app.inspection import WALL_SECONDS, inspect_safely
+from app.inspection import MAX_REPLY, WALL_SECONDS, Inspection, inspect_safely
+from app.inspector import InspectorUnavailableError, SocketInspector
 from app.models import StoredFile
 from app.routers.files import clean_filename
-from app.scanner import ScannerUnavailableError, parse_reply
+from app.scanner import ClamdScanner, ScannerUnavailableError, parse_reply
 from app.throttle import RateCounter
 from app.uploads import UploadGate
 
@@ -151,6 +157,16 @@ def test_upload_stops_without_scanner(world: World, pair: tuple[Browser, Browser
     assert world.post(alice, channel, "投稿はできる").status_code == 201
 
 
+def test_upload_stops_without_inspector(world: World, pair: tuple[Browser, Browser, int]) -> None:
+    alice, _, channel = pair
+    world.inspector.available = False
+    assert world.upload(alice, channel, b"data").status_code == 503
+    assert list(world.ctx.settings.tmp_dir.iterdir()) == []
+    assert list(world.ctx.settings.files_dir.iterdir()) == []
+    world.inspector.available = True
+    assert world.upload(alice, channel, b"data").status_code == 201
+
+
 def test_upload_limits(world: World, pair: tuple[Browser, Browser, int]) -> None:
     alice, _, channel = pair
     world.ctx.settings = replace(world.ctx.settings, max_file_bytes=1024 * 1024)
@@ -270,6 +286,102 @@ def test_progressive_jpeg_bomb_is_cut_off(tmp_path: Path) -> None:
     assert found.preview_type is None
 
 
+@pytest.fixture
+def inspector(tmp_path: Path) -> Iterator[SocketInspector]:
+    """判定用のコンテナと同じサーバを、別のプロセスで動かす。"""
+    address = tmp_path / "s"
+    code = "import sys; from pathlib import Path; from app.inspector import serve; "
+    with subprocess.Popen([sys.executable, "-c", f"{code}serve(Path(sys.argv[1]))", address]) as p:
+        deadline = time.monotonic() + 10
+        client = SocketInspector(address)
+        try:
+            while True:
+                try:
+                    client.inspect(Path(os.devnull), "ready")
+                    break
+                except InspectorUnavailableError:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+            yield client
+        finally:
+            p.kill()
+
+
+def test_inspection_over_socket(inspector: SocketInspector, tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    for name, content, expected in [
+        ("図.png", image("PNG"), Inspection(preview_type="image/png")),
+        ("a.zip", b"PK\x03\x04broken", Inspection(warning="unscannable")),
+        ("a.pdf", b"MZ\x90" + bytes(5_000_000), Inspection(warning="executable")),
+        ("a.txt", b"", Inspection()),
+    ]:
+        path.write_bytes(content)
+        assert inspector.inspect(path, name) == expected
+
+
+def test_inspector_survives_broken_requests(inspector: SocketInspector, tmp_path: Path) -> None:
+    for request in (b"", b"x", b"\x00\x01" + b"\xff" * 8 + b"a", b"\x00\x01" + bytes(8) + b"\xff"):
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(str(tmp_path / "s"))
+            conn.sendall(request)
+    assert inspector.inspect(Path(os.devnull), "a.exe").warning == "executable"
+
+
+def test_inspector_socket_is_private(inspector: SocketInspector, tmp_path: Path) -> None:
+    assert (tmp_path / "s").stat().st_mode & 0o777 == 0o600
+
+
+def test_missing_inspector_is_reported(tmp_path: Path) -> None:
+    with pytest.raises(InspectorUnavailableError):
+        SocketInspector(tmp_path / "s").inspect(Path(os.devnull), "a.png")
+
+
+UNTRUSTED_REPLIES = [
+    b'{"preview_type": "text/html"}',
+    b'{"preview_type": "image/png\\r\\nX-Evil: 1"}',
+    b'{"preview_type": {"a": 1}}',
+    b'{"preview_type": "image/png", "warning": "executable"}',
+    b'{"warning": "<script>"}',
+    b'{"other": 1}',
+    b"[]",
+    b"not json",
+    b"\xff\xfe",
+    b"[" * 200_000,
+    b'{"preview_type": "image/png"}' + b" " * MAX_REPLY,
+]
+
+
+@pytest.mark.parametrize("reply", UNTRUSTED_REPLIES)
+def test_inspector_reply_is_not_trusted(reply: bytes, tmp_path: Path) -> None:
+    address = tmp_path / "s"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(address))
+        server.listen()
+
+        def answer() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(1024)
+                # 長い応答は、読み終える前に切断される
+                with contextlib.suppress(OSError):
+                    conn.sendall(reply)
+
+        thread = Thread(target=answer)
+        thread.start()
+        found = SocketInspector(address).inspect(Path(os.devnull), "a.png")
+        thread.join()
+    assert found == Inspection(warning="unscannable")
+
+
+@pytest.mark.parametrize("reply", UNTRUSTED_REPLIES)
+def test_child_process_output_is_not_trusted(
+    reply: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done = subprocess.CompletedProcess([], 0, stdout=reply)
+    monkeypatch.setattr(subprocess, "run", lambda *_, **__: done)
+    assert inspect_safely(tmp_path, "a.png") == Inspection(warning="unscannable")
+
+
 def test_range_requests_cannot_hide_downloads(
     world: World, pair: tuple[Browser, Browser, int]
 ) -> None:
@@ -320,3 +432,24 @@ def test_scanner_reply(reply: str, verdict: str) -> None:
 def test_unexpected_scanner_reply_is_not_clean(reply: Any) -> None:
     with pytest.raises(ScannerUnavailableError):
         parse_reply(reply)
+
+
+def test_scanner_reply_has_a_length_limit(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(b"data")
+    sent = 0
+
+    def answer() -> None:
+        nonlocal sent
+        conn, _ = server.accept()
+        with conn, contextlib.suppress(OSError):
+            while sent < 50_000_000:
+                sent += conn.send(b"x" * 65536)
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        thread = Thread(target=answer)
+        thread.start()
+        with pytest.raises(ScannerUnavailableError):
+            ClamdScanner("127.0.0.1", server.getsockname()[1]).scan(path)
+        thread.join()
+    assert sent < 50_000_000

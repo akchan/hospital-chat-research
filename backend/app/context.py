@@ -9,6 +9,7 @@ from app.clock import Clock
 from app.config import Settings
 from app.db import Database
 from app.hub import Hub
+from app.inspector import Inspector
 from app.scanner import Scanner
 from app.security import SecretBox
 from app.throttle import FailureThrottle, Quota, RateCounter, RecentlySeen
@@ -24,6 +25,7 @@ class Context:
     box: SecretBox
     hub: Hub
     scanner: Scanner
+    inspector: Inspector
     login_throttle: FailureThrottle
     token_throttle: FailureThrottle
     password_checks: FailureThrottle

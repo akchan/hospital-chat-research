@@ -29,6 +29,7 @@ from app.clock import Clock
 from app.config import Settings
 from app.context import Context
 from app.hub import READ_INTERVAL
+from app.inspector import Inspector
 from app.routers import admin, auth, chat, files
 from app.scanner import Scanner
 from app.syslog import SyslogForwarder
@@ -202,9 +203,10 @@ def create_app(
     *,
     clock: Clock | None = None,
     scanner: Scanner | None = None,
+    inspector: Inspector | None = None,
     background: bool = True,
 ) -> FastAPI:
-    context = build_context(settings, clock=clock, scanner=scanner)
+    context = build_context(settings, clock=clock, scanner=scanner, inspector=inspector)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

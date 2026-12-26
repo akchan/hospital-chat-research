@@ -15,6 +15,8 @@ from sqlalchemy import select
 
 from app import security
 from app.config import Settings
+from app.inspection import Inspection, inspect_safely
+from app.inspector import InspectorUnavailableError
 from app.main import create_app
 from app.models import AuditLog, User
 from app.scanner import ScannerUnavailableError, ScanResult
@@ -52,6 +54,18 @@ class FakeScanner:
         return ScanResult("clean")
 
 
+class LocalInspector:
+    """コンテナを使わず、判定用の子プロセスを直接起動する。"""
+
+    def __init__(self) -> None:
+        self.available = True
+
+    def inspect(self, path: Path, name: str) -> Inspection:
+        if not self.available:
+            raise InspectorUnavailableError("stopped")
+        return inspect_safely(path, name)
+
+
 class Browser(TestClient):
     """1台の端末。画面と同じくOriginを付けて送る。"""
 
@@ -67,11 +81,14 @@ class Browser(TestClient):
 
 
 class World:
-    def __init__(self, app: FastAPI, clock: FakeClock, scanner: FakeScanner) -> None:
+    def __init__(
+        self, app: FastAPI, clock: FakeClock, scanner: FakeScanner, inspector: LocalInspector
+    ) -> None:
         self.app = app
         self.ctx = app.state.context
         self.clock = clock
         self.scanner = scanner
+        self.inspector = inspector
         self._count = 0
 
     def browser(self, ip: str = "10.0.0.1") -> Browser:
@@ -197,10 +214,10 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def world(settings: Settings) -> Iterator[World]:
-    clock, scanner = FakeClock(), FakeScanner()
-    app = create_app(settings, clock=clock, scanner=scanner, background=False)
+    clock, scanner, inspector = FakeClock(), FakeScanner(), LocalInspector()
+    app = create_app(settings, clock=clock, scanner=scanner, inspector=inspector, background=False)
     with TestClient(app):
-        yield World(app, clock, scanner)
+        yield World(app, clock, scanner, inspector)
 
 
 @pytest.fixture
