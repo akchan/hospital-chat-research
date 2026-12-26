@@ -26,7 +26,7 @@ services:
     build: { context: ., dockerfile: nginx/Dockerfile }
     mem_limit: 512m
     ports: ["${HTTP_PORT:-8080}:8080"]
-    networks: [web]
+    networks: [edge, web]
     depends_on:
       api: { condition: service_healthy }
     tmpfs: ["/tmp:uid=101,gid=101,mode=0700,size=128m"]
@@ -117,8 +117,10 @@ services:
       start_period: 600s
 
 networks:
-  web:
-  # 検査用のコンテナは外部に接続できない
+  # ホストにポートを公開するため、nginxだけが参加する
+  edge:
+  # apiと検査用のコンテナは外部に接続できない
+  web: { internal: true }
   scan: { internal: true }
   update:
 

@@ -24,6 +24,12 @@ FIRST_ADMIN_PASSWORD=$(compose logs --no-log-prefix api | sed -n 's/.*仮パス�
 export FIRST_ADMIN_PASSWORD
 
 status=0
+# 外部への経路がなければ、UDPのconnectはパケットを送らずに失敗する
+for name in api inspector; do
+    compose exec -T "$name" python -c "import socket, sys
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sys.exit('${name}から外部に接続できます' if udp.connect_ex(('192.0.2.1', 9)) == 0 else 0)" || status=1
+done
 compose run --rm --no-deps playwright npx playwright test "$@" || status=$?
 [ "$status" -eq 0 ] || compose logs --tail 60 api nginx clamav inspector
 reset

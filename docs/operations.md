@@ -22,7 +22,7 @@ flowchart LR
     api -. 設定した場合 .-> syslog[syslogサーバ]
 ```
 
-ホストに公開するのはnginxの8080番だけです。ファイアウォールでも、院内ネットワークからの8080番だけを許可します。
+ホストに公開するのはnginxの8080番だけです。ファイアウォールでも、院内ネットワークからの8080番だけを許可します。nginxとclamav-updater以外のコンテナは、外部に接続できません（syslogへ転送する場合のapiを除く）。
 
 | ボリューム | 内容 | 失ったとき |
 |---|---|---|
@@ -260,6 +260,8 @@ docker compose up --detach --wait
 docker volume rm hospital-chat_clamav_db
 ```
 
+同じ更新で、apiは外部に接続できなくなります。監査ログをsyslogに転送している場合は、更新の前に7.1の `compose.override.yaml` を作ります。
+
 依存パッケージとイメージのバージョンは固定しています。月に1度は `scripts/check.sh` で既知の脆弱性を調べ、見つかったら更新します。使っているソフトウェアの一覧は、`scripts/sbom.sh` で出力できます。
 
 ClamAVのイメージは `scripts/check.sh` の検査の対象外です。月に1度、[配布元](https://hub.docker.com/r/clamav/clamav/tags)に新しいイメージがないかを確認し、`compose.yaml` のタグとダイジェストを更新します。
@@ -279,13 +281,19 @@ SYSLOG_PROTOCOL=tls
 SYSLOG_CA_FILE=/syslog-ca.pem
 ```
 
-院内の認証局を使う場合は、証明書をコンテナに見せるため、`compose.override.yaml` を作ります。
+apiは外部に接続できないため、`compose.override.yaml` を作り、転送用のネットワークを足します。転送しない場合は作りません。
 
 ```yaml
 services:
   api:
+    networks: [syslog]
+    # 院内の認証局を使う場合だけ、証明書をコンテナに見せる
     volumes: ["./syslog-ca.pem:/syslog-ca.pem:ro"]
+networks:
+  syslog:
 ```
+
+このネットワークを足すと、apiは転送先以外にも接続できるようになります。必要に応じて、7.4の方法で転送先だけに制限します。
 
 ### 7.2 インターネットに接続できない場合
 
@@ -305,3 +313,16 @@ sudo iptables -I DOCKER-USER -p tcp --syn -m conntrack --ctorigdstport 8080 --ct
 - 8080は、`HTTP_PORT` で公開しているポートに合わせます。
 - サーバを再起動すると規則はなくなります。OSの起動時に、Dockerの後で実行されるように登録します。
 - 前段にプロキシを置く場合は、プロキシの側で制限します。すべての接続がプロキシのIPアドレスから来るため、この規則を入れると全員が制限を受けます。
+
+### 7.4 コンテナから外部への通信の制限
+
+ポートを公開するnginxは、Dockerの設定だけでは外部への接続を止められません。Linuxのサーバでは、nginxから始まる接続を `DOCKER-USER` チェーンで拒否します。利用者からの接続への応答は止まりません。
+
+```sh
+edge=br-$(docker network inspect --format '{{slice .Id 0 12}}' hospital-chat_edge)
+sudo iptables -I DOCKER-USER -i "$edge" -m conntrack --ctstate NEW -j REJECT
+```
+
+- サーバを再起動すると規則はなくなります。`docker compose down` の後に起動した場合も、ネットワークの名前が変わります。どちらの場合も入れ直します。
+- syslogへの転送を使う場合は、ネットワーク名を `hospital-chat_syslog` に替え、`-i` の後に `! -d 転送先のIPアドレス` を足した規則も入れます。
+- コンテナからサーバ自身への接続は、このチェーンを通りません。SSHなどサーバで動くサービスは、`INPUT` チェーンで接続元を管理用の端末に限ります。
