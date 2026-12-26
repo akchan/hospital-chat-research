@@ -29,7 +29,7 @@ flowchart LR
 | `files` | 添付ファイル | バックアップから復元する |
 | `keys` | 二要素認証の秘密鍵を暗号化する鍵 | 全員が二要素認証を登録し直す |
 | `backups` | バックアップ | 別の場所に写したものを使う |
-| `clamav_db` | ウイルスの定義ファイル | 自動で取得し直す |
+| `clamav_data` | ウイルスの定義ファイル | 自動で取得し直す |
 
 ## 2. 日常の確認
 
@@ -210,7 +210,15 @@ docker compose up --detach --wait
    docker compose up --detach --build --wait
    ```
 
+2026-12-26より前のバージョンから更新すると、ウイルスの定義ファイルを新しいボリューム（`clamav_data`）に取得し直します。古いボリュームは使わなくなるため、更新後に削除できます。
+
+```sh
+docker volume rm hospital-chat_clamav_db
+```
+
 依存パッケージとイメージのバージョンは固定しています。月に1度は `scripts/check.sh` で既知の脆弱性を調べ、見つかったら更新します。使っているソフトウェアの一覧は、`scripts/sbom.sh` で出力できます。
+
+ClamAVのイメージは `scripts/check.sh` の検査の対象外です。月に1度、[配布元](https://hub.docker.com/r/clamav/clamav/tags)に新しいイメージがないかを確認し、`compose.yaml` のタグとダイジェストを更新します。
 
 ## 7. 設定
 

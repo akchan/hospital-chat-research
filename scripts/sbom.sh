@@ -10,7 +10,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 scripts/compose.sh build --quiet
-docker pull --quiet "$clamav" >/dev/null
+docker pull --quiet --platform linux/amd64 "$clamav" >/dev/null
 mkdir -p sbom
 for item in "api hospital-chat-api" "nginx hospital-chat-nginx" "clamav $clamav"; do
     name=${item%% *}

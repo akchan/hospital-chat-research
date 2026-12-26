@@ -10,6 +10,16 @@ x-hardening: &hardening
     driver: json-file
     options: { max-size: 20m, max-file: "5" }
 
+# ファイルを解析するlibxml2に既知の脆弱性がない、公式のAlpine版を使う。配布はamd64だけ（ADR-0007）。
+# 定義ファイルを同梱しているので、外部に接続できない場所でも初回から検査できる
+x-clamav: &clamav
+  <<: *hardening
+  image: clamav/clamav:1.5.5@sha256:46eb6eaa5c37f92e472b9347090a5bb09f6d2ed57a0fce36af0843ddea98eddd
+  platform: linux/amd64
+  user: "100:101"
+  # 既定のエントリポイントは、読み取り専用のボリュームの所有者を変えようとして失敗する
+  entrypoint: ["/sbin/tini", "--"]
+
 services:
   nginx:
     <<: *hardening
@@ -50,34 +60,35 @@ services:
       SYSLOG_PROTOCOL: ${SYSLOG_PROTOCOL:-tls}
       SYSLOG_CA_FILE: ${SYSLOG_CA_FILE:-}
 
-  # 定義ファイルを同梱したイメージなので、外部に接続できない場所でも初回から検査できる
   clamav:
-    <<: *hardening
-    image: clamav/clamav:1.5.5-debian-unprivileged
+    <<: *clamav
     command: ["clamd", "--config-file=/conf/clamd.conf"]
     mem_limit: 4g
     networks: [scan]
     depends_on:
       clamav-updater: { condition: service_healthy }
-    tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700,size=1g", "/run/clamav:uid=1000,gid=1000,mode=0700"]
+    tmpfs: ["/tmp:uid=100,gid=101,mode=0700,size=1g", "/run/clamav:uid=100,gid=101,mode=0700"]
     volumes:
-      - clamav_db:/var/lib/clamav:ro
+      - clamav_data:/var/lib/clamav:ro
       - ./clamav/clamd.conf:/conf/clamd.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "echo PING | nc -w 5 127.0.0.1 3310 | grep -q PONG"]
+      # PINGは検査が止まっていても応答するため、1バイトのデータを実際に検査させる
+      test:
+        - CMD-SHELL
+        - printf 'zINSTREAM\000\000\000\000\001x\000\000\000\000' | nc -w 8 127.0.0.1 3310 | grep -q OK
       interval: 15s
       timeout: 10s
+      retries: 4
       start_period: 180s
 
   clamav-updater:
-    <<: *hardening
-    image: clamav/clamav:1.5.5-debian-unprivileged
+    <<: *clamav
     mem_limit: 2g
     command: ["freshclam", "--daemon", "--foreground", "--stdout", "--config-file=/conf/freshclam.conf"]
     networks: [update]
-    tmpfs: ["/tmp:uid=1000,gid=1000,mode=0700", "/run/clamav:uid=1000,gid=1000,mode=0700"]
+    tmpfs: ["/tmp:uid=100,gid=101,mode=0700", "/run/clamav:uid=100,gid=101,mode=0700"]
     volumes:
-      - clamav_db:/var/lib/clamav
+      - clamav_data:/var/lib/clamav
       - ./clamav/freshclam.conf:/conf/freshclam.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "ls /var/lib/clamav/main.c?d /var/lib/clamav/daily.c?d"]
@@ -96,4 +107,4 @@ volumes:
   files:
   keys:
   backups:
-  clamav_db:
+  clamav_data:
