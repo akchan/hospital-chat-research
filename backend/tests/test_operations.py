@@ -4,6 +4,8 @@ import errno
 import os
 import re
 import shutil
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -150,6 +152,117 @@ def test_leftovers_are_removed_but_not_a_running_backup(
     path = backup.backup(settings, now)
     assert not leftover.exists()
     assert list(settings.backup_dir.glob("backup-*")) == backup.list_backups(settings) == [path]
+
+
+def test_backup_ignores_paths_outside_the_store(world: World) -> None:
+    """apiが乗っ取られても、DBや保存先への細工で以前のバックアップを書き換えられない。"""
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"content")
+    first = backup.backup(settings, world.ctx.now())
+    before = (first / "chat.sqlite3").read_bytes()
+    with world.ctx.db.read() as db:
+        name = db.scalars(select(StoredFile.storage_name)).one()
+    stored = settings.files_dir / name
+    stored.unlink()
+    stored.symlink_to(first / "chat.sqlite3")
+    with pytest.raises(backup.BackupError, match="大きさが一致しません"):
+        backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
+    with world.ctx.db.write() as db:
+        db.execute(update(StoredFile).values(storage_name=f"../../{first.name}/chat.sqlite3"))
+    with pytest.raises(backup.BackupError, match="保存名"):
+        backup.backup(settings, world.ctx.now() + timedelta(minutes=2))
+    assert backup.list_backups(settings) == [first]
+    assert (first / "chat.sqlite3").read_bytes() == before
+
+
+def test_restore_does_not_trust_the_current_data(world: World, tmp_path: Path) -> None:
+    """乗っ取られたapiがDBや添付ファイルの保存先に細工しても、バックアップのとおりに復元する。"""
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"content")
+    name = backup.backup(settings, world.ctx.now()).name
+    copy = settings.backup_dir / name / "chat.sqlite3"
+    stored = settings.files_dir / next((copy.parent / "files").iterdir()).name
+    with world.ctx.db.write() as db:
+        changes = {"login_id": "\x1b[2Jfake", "is_admin": False}
+        db.execute(update(User).where(User.login_id == "admin").values(changes))
+        db.connection().exec_driver_sql(f"UPDATE sqlite_sequence SET seq = {2**63 - 1}")
+    world.ctx.db.close()
+
+    # 作業用の名前で先に置かれたWALとリンク、フォルダに置き換えられた保存先
+    evil = tmp_path / "evil.sqlite3"
+    shutil.copyfile(copy, evil)
+    with closing(sqlite3.connect(evil)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("UPDATE users SET password_hash = 'evil'")
+        writer.commit()
+        planted = settings.db_path.with_name("restoring")
+        planted.mkdir()
+        shutil.copyfile(f"{evil}-wal", planted / "chat.sqlite3-wal")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    settings.files_dir.with_name("restoring").symlink_to(outside)
+    stored.unlink()
+    stored.mkdir()
+
+    differences = backup.restore(settings, name, world.ctx.now())
+    assert differences[0].startswith("?[2Jfake: ")
+    assert stored.read_bytes() == b"content"
+    assert not stored.is_symlink()
+    assert outside.exists()
+    assert list(outside.iterdir()) == []
+    assert not planted.exists()
+    with closing(sqlite3.connect(settings.db_path)) as db:
+        assert db.execute("SELECT 1 FROM users WHERE password_hash = 'evil'").fetchone() is None
+        highest = db.execute("SELECT max(seq) FROM sqlite_sequence").fetchone()[0]
+        assert highest < 10_000
+
+
+@pytest.mark.parametrize("damage", ["garbage", "types", "journal", "link"])
+def test_restore_over_a_damaged_database(world: World, tmp_path: Path, damage: str) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    world.channel(world.member(admin, MEMBER), admin)
+    name = backup.backup(settings, world.ctx.now()).name
+    world.ctx.db.close()
+    if damage == "garbage":
+        settings.db_path.write_bytes(b"garbage" * 1000)
+        with pytest.raises(backup.BackupError, match="壊れている"):
+            cli.replace_key(settings, world.ctx.now())
+    elif damage == "types":
+        with closing(sqlite3.connect(settings.db_path)) as db, db:
+            db.execute("UPDATE memberships SET visible_from = 'x'")
+    elif damage == "journal":
+        settings.db_path.with_name("chat.sqlite3-journal").mkdir()
+    else:
+        settings.db_path.rename(tmp_path / "elsewhere.sqlite3")
+        settings.db_path.symlink_to(tmp_path / "elsewhere.sqlite3")
+        with pytest.raises(backup.BackupError, match="保存先"):
+            backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
+    differences = backup.restore(settings, name, world.ctx.now())
+    assert "現在のDBを読めない" in differences[0]
+    assert not settings.db_path.is_symlink()
+    backup.check_database(settings.db_path)
+
+
+def test_restore_keeps_other_runs_waiting(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    channel = world.channel(world.member(admin, MEMBER), admin)
+    world.upload(admin, channel, b"content")
+    now, copyfile = world.ctx.now(), shutil.copyfile
+    name = backup.backup(settings, now).name
+    world.ctx.db.close()
+    attempts = []
+
+    def start_another(source: Path, target: Path) -> None:
+        with pytest.raises(backup.BackupError, match="実行中"):
+            backup.backup(settings, now + timedelta(minutes=1))
+        attempts.append(target)
+        copyfile(source, target)
+
+    monkeypatch.setattr(shutil, "copyfile", start_another)
+    backup.restore(settings, name, now)
+    assert len(attempts) == 2
 
 
 def test_recover_admin(world: World, capsys: pytest.CaptureFixture[str]) -> None:
@@ -354,5 +467,8 @@ def test_cli_uses_environment(world: World, monkeypatch: pytest.MonkeyPatch) -> 
         ("BACKUP_DIR", settings.backup_dir),
     ]:
         monkeypatch.setitem(os.environ, name, str(path))
+    # バックアップ用のコンテナには鍵を置かない
+    settings.key_path.unlink()
     cli.main(["backup"])
     assert len(backup.list_backups(settings)) == 1
+    assert not settings.key_path.exists()

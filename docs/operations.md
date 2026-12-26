@@ -15,7 +15,9 @@ flowchart LR
         api --- db[("db<br>SQLite")]
         api --- files[("files<br>添付ファイル")]
         api --- keys[("keys<br>暗号化の鍵")]
-        api --- backups[("backups")]
+        db -.-> backup["backup、restore<br>実行するときだけ起動"]
+        files -.-> backup
+        backup --- backups[("backups")]
         files -. 読み取り専用 .-> nginx
     end
     updater -- HTTPS --> mirror[ClamAVの配布元または院内ミラー]
@@ -23,6 +25,8 @@ flowchart LR
 ```
 
 ホストに公開するのはnginxの8080番だけです。ファイアウォールでも、院内ネットワークからの8080番だけを許可します。nginxとclamav-updater以外のコンテナは、外部に接続できません（syslogへ転送する場合のapiを除く）。
+
+バックアップの取得と復元は、専用のコンテナ（`backup` と `restore`）で行います。`backups` ボリュームは他のコンテナから見えないため、apiが乗っ取られても、取得済みのバックアップは読み取りも削除もできません。稼働中のDB、添付ファイル、暗号化の鍵は、apiの処理に必要なため、この方法では守れません。`docker compose up` では起動せず、3章のコマンドを実行している間だけ動きます。
 
 | ボリューム | 内容 | 失ったとき |
 |---|---|---|
@@ -53,22 +57,24 @@ docker compose logs --since 24h api      # 警告とディスクの空き
 稼働中に実行できます。DBと添付ファイルを写し、整合性を検査してから完成とします。
 
 ```sh
-docker compose exec -T api python -m app.cli backup
-docker compose exec -T api python -m app.cli list-backups
+docker compose run --rm -T backup     # 取得する
+docker compose run --rm -T restore    # 一覧を表示する。復元はしない
 ```
 
 初期設定では新しい7世代を残し、古いものから削除します。毎日2時に実行する場合は、サーバのcronに次のように登録します。
 
 ```cron
-0 2 * * * cd /opt/hospital-chat && docker compose exec -T api python -m app.cli backup || logger -p user.err "hospital-chat backup failed"
+0 2 * * * cd /opt/hospital-chat && docker compose exec -T api true && docker compose run --rm -T backup || logger -p user.err "hospital-chat backup failed"
 ```
+
+`exec -T api true` は、apiが動いているときだけ取得するために付けます。侵害の調査などでapiを止めている間も取得を続けると、止める前の世代が毎日1つずつ削除されるためです。
 
 古い世代は、新しい世代が完成してから削除します。保存先には、DBと添付ファイルの合計の「残す世代数+1」倍（初期設定では8倍）に、`MIN_FREE_MB`（初期値5GB）を加えた容量が必要です。足りなければ `BACKUP_KEEP` を減らすか、別のディスクに置きます（3.5）。
 
 `BACKUP_KEEP` を減らしても、超えた分が削除されるのは次の取得が成功した後です。空きが足りずに取得できない場合は、3.2で保管済みの古い世代を手動で削除します。
 
 ```sh
-docker compose exec -T api rm -r /backups/backup-20270101T170000Z
+docker compose run --rm -T backup rm -r /backups/backup-20270101T170000Z
 ```
 
 失敗すると理由を表示し、0以外の終了コードで終わります。途中まで作ったものは削除し、以前の世代は残します。
@@ -82,8 +88,11 @@ docker compose exec -T api rm -r /backups/backup-20270101T170000Z
 `backups` ボリュームは同じサーバにあるため、サーバの故障やランサムウェアの被害では同時に失われます。取得のたびに、別の場所へ写します。
 
 ```sh
-docker compose cp api:/backups/backup-20270101T170000Z /mnt/backup/
+docker compose run --rm -T restore tar -C /backups -cf - backup-20270101T170000Z \
+    | tar -C /mnt/backup -xf -
 ```
+
+コピー先のフォルダに `chat.sqlite3`、`files`、`manifest.json` があることを確認します。
 
 - 直近の2世代は、すぐに復元できる場所に置きます。3世代目以降は、書き込みも削除もできない場所（ネットワークから切り離した媒体、WORM対応のストレージなど）に移します。
 - バックアップには患者情報が含まれることがあります。暗号化したディスクに置き、アクセスできる人を限ります。
@@ -112,8 +121,8 @@ docker compose cp api:/keys/totp.key ./keys-copy/totp.key
 2. バックアップを選んで復元します。
 
    ```sh
-   docker compose run --rm --no-deps api python -m app.cli list-backups
-   docker compose run --rm --no-deps api python -m app.cli restore backup-20270101T170000Z
+   docker compose run --rm -T restore
+   docker compose run --rm -T restore python -m app.cli restore backup-20270101T170000Z
    ```
 
 3. 表示された「復元前との違い」を確認します。停止した職員や、解除した管理者権限が元に戻っていることがあります。表示を控え、再開した直後に管理画面で直します。急ぐ必要がある場合は、`nginx` を起動する前にネットワークからの接続を遮断しておきます。
@@ -126,20 +135,21 @@ docker compose cp api:/keys/totp.key ./keys-copy/totp.key
 
 - 全員のログインが解除され、未使用の登録用トークンはすべて失効します。トークンは発行し直します。
 - 復元したことは、監査ログに「要確認」として残ります。
+- 現在のDBが壊れていても復元できます。その場合、復元前との違いは表示されません。
 - 暗号化の鍵を交換する前に取得したバックアップを復元した場合は、再開する前に、もう一度鍵を交換します（5.4）。
 - 復元前のDBは、`db` ボリュームに `before-restore-日時.sqlite3` という名前で残ります。バックアップより後の監査ログを調べるときに使います。削除済みの本文が含まれることもあるため、不要になったら削除します。
 
 別のサーバに復元する場合は、起動する前に、保管しておいた鍵とバックアップをボリュームに入れます。
 
 ```sh
-docker compose create
-docker compose cp ./keys-copy/. api:/keys/
-docker compose cp /mnt/backup/backup-20270101T170000Z api:/backups/
-docker compose run --rm --no-deps --user root --cap-add CHOWN --cap-add DAC_OVERRIDE \
-    api chown -R app:app /keys /backups
+docker compose build
+tar -C ./keys-copy -cf - totp.key \
+    | docker compose run --rm -T --no-deps api tar -C /keys -xf -
+tar -C /mnt/backup -cf - backup-20270101T170000Z \
+    | docker compose run --rm -T backup tar -C /backups -xf -
 ```
 
-この後は、上の手順2から進めます。元のDBがないため、復元前との違いは表示されません。バックアップを取得した後に停止した職員がいれば、再開した直後に停止し直します。
+サーバに残った `keys-copy` は削除します。この後は、上の手順2から進めます。元のDBがないため、復元前との違いは表示されません。バックアップを取得した後に停止した職員がいれば、再開した直後に停止し直します。
 
 年に1度は、本番とは別のサーバで復元の訓練を行います。
 
@@ -157,17 +167,16 @@ volumes:
     driver_opts: { type: none, o: bind, device: /mnt/backup-disk/hospital-chat }
 ```
 
-すでに運用している場合は、`compose.override.yaml` を作る前に、これまでのバックアップを移してボリュームを削除します。`down` から再開までの間は利用できません。
+すでに運用している場合は、`compose.override.yaml` を作る前に、これまでのバックアップを移してボリュームを削除します。利用を止める必要はありません。
 
 ```sh
-sudo docker compose cp api:/backups/. /mnt/backup-disk/hospital-chat/
-sudo chown -R 10001:10001 /mnt/backup-disk/hospital-chat
-sudo ls /mnt/backup-disk/hospital-chat    # 全世代が写っていること
-docker compose down
+docker compose run --rm -T restore tar -C /backups -cf - . \
+    | sudo tar -C /mnt/backup-disk/hospital-chat --numeric-owner -xpf -
+sudo ls -l /mnt/backup-disk/hospital-chat    # 全世代が写っていて、所有者が10001であること
 docker volume rm hospital-chat_backups
 ```
 
-どちらの場合も、最後に `docker compose up --detach --wait` を実行します。ディスクがマウントされていないと、apiは起動しません。同じサーバの中にあるため、3.2の保管も続けます。
+どちらの場合も、最後に3.1のコマンドで取得と一覧の表示を試します。フォルダがないと取得は失敗します。同じサーバの中にあるため、3.2の保管も続けます。
 
 ## 4. アカウントの管理
 
@@ -223,7 +232,7 @@ docker compose exec api python -m app.cli recover-admin <職員番号>
 ### 5.2 サーバや管理者のアカウントが疑わしい場合
 
 1. サーバをネットワークから切り離します。電源は切りません。
-2. 利用を止めます。コンテナとボリュームは削除しません（`down --volumes` を実行しません）。
+2. 利用を止めます。コンテナとボリュームは削除しません（`down --volumes` を実行しません）。古い世代が削除されないよう、調査が終わるまでバックアップも取得しません。cronに登録した取得を止めます。
 
    ```sh
    docker compose stop nginx
@@ -298,6 +307,8 @@ docker compose up --detach --wait
 ```sh
 docker volume rm hospital-chat_clamav_db
 ```
+
+同じ更新で、バックアップのコマンドが変わります。apiからは取得できなくなるため、cronの登録を3.1の内容に書き換えます。更新の直前のバックアップだけは、これまでのコマンド（`docker compose exec -T api python -m app.cli backup`）で取得します。取得済みのバックアップは、更新後もそのまま使えます。
 
 同じ更新で、apiは外部に接続できなくなります。監査ログをsyslogに転送している場合は、更新の前に7.1の `compose.override.yaml` を作ります。
 

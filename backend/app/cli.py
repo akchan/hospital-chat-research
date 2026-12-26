@@ -145,19 +145,21 @@ def main(argv: list[str] | None = None) -> None:
         for path in backup.list_backups(settings):
             print(path.name)
         return
+    if options.command == "backup":
+        # 専用のコンテナには鍵がないため、build_contextを使わない
+        try:
+            print(backup.backup(settings, SystemClock().now()).name)
+        except backup.BackupError as error:
+            sys.exit(str(error))
+        return
     ctx = build_context(settings)
     try:
         if options.command == "recover-admin":
             recover_admin(ctx, options.login_id)
         elif options.command == "seed":
             seed(ctx, options.users)
-        elif options.command == "test-code":
-            test_code(ctx, options.login_id)
         else:
-            try:
-                print(backup.backup(settings, ctx.now()).name)
-            except backup.BackupError as error:
-                sys.exit(str(error))
+            test_code(ctx, options.login_id)
     finally:
         ctx.db.close()
 

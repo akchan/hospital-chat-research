@@ -31,6 +31,15 @@ udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sys.exit('${name}から外部に接続できます' if udp.connect_ex(('192.0.2.1', 9)) == 0 else 0)" || status=1
 done
 compose run --rm --no-deps playwright npx playwright test "$@" || status=$?
+
+# 画面の操作で作ったデータを、専用のコンテナでバックアップして復元する。apiからは見えない
+compose run --rm -T backup || status=1
+compose exec -T api python -c "import os, sys
+sys.exit('apiからバックアップが見えます' if os.listdir('/backups') else 0)" || status=1
+compose stop nginx api
+name=$(compose run --rm -T restore | tail -1)
+compose run --rm -T restore python -m app.cli restore "$name" || status=1
+compose up --detach --wait nginx || status=1
 [ "$status" -eq 0 ] || compose logs --tail 60 api nginx clamav inspector
 reset
 compose down >/dev/null 2>&1

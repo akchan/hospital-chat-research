@@ -20,6 +20,23 @@ x-clamav: &clamav
   # 既定のエントリポイントは、読み取り専用のボリュームの所有者を変えようとして失敗する
   entrypoint: ["/sbin/tini", "--"]
 
+# バックアップの取得と復元は、apiが乗っ取られてもバックアップを読んだり消したりできないよう、
+# 実行するときだけ起動する別のコンテナで行う。使い方は docs/operations.md の3章
+x-backup: &backup
+  <<: *hardening
+  # apiと同じイメージを使う。別にビルドすると、更新したときに古いまま残る
+  image: ${COMPOSE_PROJECT_NAME}-api
+  pull_policy: never
+  profiles: [backup]
+  restart: "no"
+  healthcheck: { disable: true }
+  mem_limit: 512m
+  network_mode: none
+  tmpfs: ["/tmp:uid=10001,gid=10001,mode=0700"]
+  environment:
+    MIN_FREE_MB: ${MIN_FREE_MB:-5120}
+    BACKUP_KEEP: ${BACKUP_KEEP:-7}
+
 services:
   nginx:
     <<: *hardening
@@ -43,7 +60,6 @@ services:
       - db:/data/db
       - files:/data/files
       - keys:/keys
-      - backups:/backups
       - inspector:/run/inspector:ro
     environment:
       INITIAL_ADMIN_ID: ${INITIAL_ADMIN_ID:-admin}
@@ -54,12 +70,28 @@ services:
       REGISTRATION_TOKEN_DAYS: ${REGISTRATION_TOKEN_DAYS:-14}
       MIN_FREE_MB: ${MIN_FREE_MB:-5120}
       BULK_DOWNLOAD_LIMIT: ${BULK_DOWNLOAD_LIMIT:-30}
-      BACKUP_KEEP: ${BACKUP_KEEP:-7}
       CLAMAV_HOST: clamav
       SYSLOG_HOST: ${SYSLOG_HOST:-}
       SYSLOG_PORT: ${SYSLOG_PORT:-6514}
       SYSLOG_PROTOCOL: ${SYSLOG_PROTOCOL:-tls}
       SYSLOG_CA_FILE: ${SYSLOG_CA_FILE:-}
+
+  backup:
+    <<: *backup
+    command: ["python", "-m", "app.cli", "backup"]
+    volumes:
+      # 稼働中のDBを読むには、WALの共有メモリに書き込める必要がある
+      - db:/data/db
+      - files:/data/files:ro
+      - backups:/backups
+
+  restore:
+    <<: *backup
+    command: ["python", "-m", "app.cli", "list-backups"]
+    volumes:
+      - db:/data/db
+      - files:/data/files
+      - backups:/backups:ro
 
   # 添付ファイルの形式を判定する。画像や音声のライブラリに脆弱性があっても影響が及ばないよう、
   # ネットワークにつながず、DB、添付ファイル、鍵、バックアップを載せない（ADR-0004）

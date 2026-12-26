@@ -5,11 +5,13 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -19,10 +21,16 @@ PREFIX = "backup-"
 DB_NAME = "chat.sqlite3"
 LOCK_NAME = ".lock"
 MB = 1024 * 1024
+# 書き換えられたDBの番号を引き継いで、新しい記録を作れなくなるのを防ぐ
+MAX_LAST_ID = 10**12
 
 
 class BackupError(Exception):
     pass
+
+
+class NotADatabase(BackupError):
+    """DBのファイルが壊れているか、通常のファイルではない。復元は続けられる。"""
 
 
 def check_database(path: Path) -> None:
@@ -35,7 +43,12 @@ def check_database(path: Path) -> None:
 
 def _stored_files(path: Path) -> list[tuple[str, int]]:
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-        return list(db.execute("SELECT storage_name, size FROM files"))
+        files = list(db.execute("SELECT storage_name, size FROM files"))
+    for name, _ in files:
+        # apiが乗っ取られてDBを書き換えられても、「../」などで以前のバックアップを上書きさせない
+        if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
+            raise BackupError(f"DBにある添付ファイルの保存名が正しくありません: {name!r}")
+    return files
 
 
 def _check_files(db_path: Path, directory: Path) -> int:
@@ -48,13 +61,18 @@ def _check_files(db_path: Path, directory: Path) -> int:
 
 
 @contextmanager
-def _lock(directory: Path) -> Iterator[None]:
-    """cronと手動の実行が重なったとき、作成中のものを後から始めた側に削除させない。"""
-    with (directory / LOCK_NAME).open("w") as file:
+def _lock(directory: Path, *, create: bool = True) -> Iterator[None]:
+    """cronと手動の実行が重なったとき、作成中や復元中のものを他の実行に削除させない。"""
+    path = directory / LOCK_NAME
+    if not create and not path.exists():
+        # 別のサーバから写したバックアップを、読み取り専用で復元に使う場合
+        yield
+        return
+    with path.open("w" if create else "r") as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise BackupError("別のバックアップが実行中です") from error
+            raise BackupError("別のバックアップか復元が実行中です") from error
         yield
 
 
@@ -78,6 +96,9 @@ def backup(settings: Settings, now: datetime) -> Path:
     try:
         settings.backup_dir.mkdir(parents=True, exist_ok=True)
         settings.backup_dir.chmod(0o700)
+        # apiが書き換えたリンクをたどって、以前のバックアップを写し直さない
+        if not _is_regular(settings.db_path) or settings.files_dir.is_symlink():
+            raise BackupError(f"DBか添付ファイルの保存先が正しくありません: {settings.data_dir}")
         with _lock(settings.backup_dir):
             # 強制終了で残ったもの。空きを調べる前に削除しないと、容量不足から回復できない
             for leftover in settings.backup_dir.glob(f"{PREFIX}*.partial"):
@@ -109,9 +130,14 @@ def _copy(settings: Settings, working: Path, now: datetime) -> None:
         source.backup(target)
         target.execute("PRAGMA journal_mode=DELETE")
     missing = 0
-    for name, _ in _stored_files(copy):
+    for name, size in _stored_files(copy):
+        source_path = settings.files_dir / name
         try:
-            shutil.copyfile(settings.files_dir / name, working / "files" / name)
+            status = source_path.lstat()
+            # 大きさは写す前に調べる。空き容量の確認では、DBに記録された大きさを使っている
+            if not stat.S_ISREG(status.st_mode) or status.st_size != size:
+                raise BackupError(f"添付ファイルが壊れているか、大きさが一致しません: {name}")
+            shutil.copyfile(source_path, working / "files" / name)
         except FileNotFoundError:
             # DBを写したあとに投稿が削除された場合。バックアップ側からも登録を消す
             missing += 1
@@ -144,24 +170,86 @@ def restore(settings: Settings, name: str, now: datetime) -> list[str]:
 
     バックアップより後に行った停止や権限の解除は元に戻るため、差のあるユーザを返す。
     """
+    try:
+        # 復元中に別のバックアップが完成し、復元元が古い世代として削除されるのを防ぐ
+        with _lock(settings.backup_dir, create=False):
+            return _restore(settings, name, now)
+    except (OSError, sqlite3.Error) as error:
+        raise BackupError(f"復元に失敗しました: {error}") from error
+
+
+def _restore(settings: Settings, name: str, now: datetime) -> list[str]:
     source = settings.backup_dir / name
     if source not in list_backups(settings):
         raise BackupError(f"バックアップが見つかりません: {name}")
     check_database(source / DB_NAME)
     _check_files(source / DB_NAME, source / "files")
-    refuse_while_running(settings)
+    with suppress(NotADatabase):
+        refuse_while_running(settings)
 
+    # 復元先は、乗っ取られたapiが書き込めた場所でもある。
+    # 先に置かれたリンクやWALを使わないよう、作業用のフォルダは作り直す
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
+    if settings.files_dir.is_symlink() or not settings.files_dir.is_dir():
+        _remove(settings.files_dir)
     settings.files_dir.mkdir(parents=True, exist_ok=True)
-    for path in (source / "files").iterdir():
-        temporary = settings.files_dir / f"{path.name}.restoring"
-        shutil.copyfile(path, temporary)
-        temporary.chmod(0o644)
-        os.replace(temporary, settings.files_dir / path.name)
-    incoming = settings.db_path.with_name("restoring.sqlite3")
-    shutil.copyfile(source / DB_NAME, incoming)
-    incoming.chmod(0o600)
-    differences, last_ids = _compare(settings.db_path, incoming)
+    working_files = _new_directory(settings.files_dir.with_name("restoring"))
+    working_db = _new_directory(settings.db_path.with_name("restoring"))
+    try:
+        for path in (source / "files").iterdir():
+            temporary = working_files / path.name
+            shutil.copyfile(path, temporary)
+            temporary.chmod(0o644)
+            target = settings.files_dir / path.name
+            if target.is_dir():
+                _remove(target)
+            os.replace(temporary, target)
+        incoming = working_db / DB_NAME
+        shutil.copyfile(source / DB_NAME, incoming)
+        incoming.chmod(0o600)
+        differences = _prepare(settings.db_path, incoming, name, now)
+        check_database(incoming)
+        # バックアップ後の監査ログを失わないよう、復元前のDBを残す
+        kept = settings.db_path.with_name(f"before-restore-{now:%Y%m%dT%H%M%SZ}.sqlite3")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            current = settings.db_path.with_name(settings.db_path.name + suffix)
+            if _is_regular(current):
+                current.chmod(0o600)
+                os.replace(current, kept.with_name(kept.name + suffix))
+            else:
+                _remove(current)
+        os.replace(incoming, settings.db_path)
+    finally:
+        shutil.rmtree(working_files, ignore_errors=True)
+        shutil.rmtree(working_db, ignore_errors=True)
+    return differences
+
+
+def _remove(path: Path) -> None:
+    """リンクの場合は、リンク先ではなくリンクだけを削除する。"""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _new_directory(path: Path) -> Path:
+    _remove(path)
+    path.mkdir(mode=0o700)
+    return path
+
+
+def _is_regular(path: Path) -> bool:
+    """シンボリックリンクは、リンク先が通常のファイルでもFalseにする。"""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _prepare(current: Path, incoming: Path, name: str, now: datetime) -> list[str]:
+    """復元するDBのログインとトークンを無効にし、復元したことを記録する。"""
+    differences, last_ids = _compare(current, incoming)
     stamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
     with closing(sqlite3.connect(incoming)) as db, db:
         db.execute("DELETE FROM sessions")
@@ -181,16 +269,8 @@ def restore(settings: Settings, name: str, now: datetime) -> list[str]:
                 json.dumps({"changed_users": len(differences)}),
             ),
         )
-    if settings.db_path.exists():
-        # バックアップ後の監査ログを失わないよう、復元前のDBを残す
-        kept = settings.db_path.with_name(f"before-restore-{now:%Y%m%dT%H%M%SZ}.sqlite3")
-        os.replace(settings.db_path, kept)
-        kept.chmod(0o600)
-    for suffix in ("-wal", "-shm"):
-        settings.db_path.with_name(settings.db_path.name + suffix).unlink(missing_ok=True)
-    os.replace(incoming, settings.db_path)
-    check_database(settings.db_path)
-    return differences
+    # 書き換えられたDBの職員番号に含まれる制御文字で、端末の表示を偽装させない
+    return ["".join(c if c.isprintable() else "?" for c in line) for line in differences]
 
 
 USER_COLUMNS = "SELECT id, login_id, status, is_admin, password_hash, totp_secret FROM users"
@@ -199,19 +279,22 @@ ACTIVE_MEMBERS = "SELECT channel_id, user_id, visible_from FROM memberships WHER
 
 def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
     """復元で状態、管理者権限、認証情報、参加チャンネルが変わるユーザを調べる。"""
-    unknown: tuple[list[str], dict[str, int]] = (
-        ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"],
-        {},
-    )
-    if not current.exists():
-        return unknown
-    try:
-        with closing(sqlite3.connect(current)) as db:
-            now_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
-            now_members = {row[:2]: row[2] for row in db.execute(ACTIVE_MEMBERS)}
-            last_ids = dict(db.execute("SELECT name, seq FROM sqlite_sequence"))
-    except sqlite3.DatabaseError:
-        return unknown
+    if _is_regular(current):
+        # 壊れたDBや、想定外の型の値が入ったDBでも、復元は続ける
+        with suppress(sqlite3.DatabaseError, TypeError, ValueError):
+            return _differences(current, incoming)
+    return ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"], {}
+
+
+def _differences(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
+    with closing(sqlite3.connect(current)) as db:
+        now_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
+        now_members = {row[:2]: row[2] for row in db.execute(ACTIVE_MEMBERS)}
+        last_ids = {
+            table: last_id
+            for table, last_id in db.execute("SELECT name, seq FROM sqlite_sequence")
+            if isinstance(last_id, int) and last_id <= MAX_LAST_ID
+        }
     with closing(sqlite3.connect(incoming)) as db:
         old_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
         old_members = {row[:2]: row[2] for row in db.execute(ACTIVE_MEMBERS)}
@@ -244,6 +327,8 @@ def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
 def refuse_while_running(settings: Settings) -> None:
     if not settings.db_path.exists():
         return
+    if not _is_regular(settings.db_path):
+        raise NotADatabase(f"DBが通常のファイルではありません: {settings.db_path}")
     try:
         with closing(sqlite3.connect(settings.db_path, timeout=1)) as db:
             # 他の接続が残っていると、排他モードでの書き込みに失敗する
@@ -251,5 +336,8 @@ def refuse_while_running(settings: Settings) -> None:
             db.execute("BEGIN EXCLUSIVE")
             db.rollback()
             db.execute("PRAGMA journal_mode=DELETE")
-    except sqlite3.OperationalError as error:
-        raise BackupError("APIが動いています。停止してからやり直してください") from error
+    except sqlite3.DatabaseError as error:
+        # 拡張コードの下位8ビットが、エラーの種類を表す
+        if error.sqlite_errorcode & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise BackupError("APIが動いています。停止してからやり直してください") from error
+        raise NotADatabase(f"DBが壊れているため開けません: {error}") from error

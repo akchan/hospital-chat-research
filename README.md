@@ -95,16 +95,18 @@ docker compose exec api python -m app.cli test-code test0001
 ### 停止と削除
 
 ```sh
-docker compose down            # 停止する。データは残る
-docker compose down --volumes  # データ、暗号化の鍵、バックアップもすべて削除する
+docker compose down                              # 停止する。データは残る
+docker compose --profile backup down --volumes  # データ、暗号化の鍵、バックアップもすべて削除する
 ```
+
+バックアップを別のディスクに置いた場合（[運用手順書](docs/operations.md) 3.5）は、そのフォルダも手動で削除します。
 
 ## テスト
 
 | コマンド | 内容 |
 |---|---|
 | `scripts/check.sh` | pytest、Playwright、静的解析、依存パッケージの脆弱性検査 |
-| `scripts/test-e2e.sh` | Playwrightだけを実行する |
+| `scripts/test-e2e.sh` | Playwrightと、バックアップと復元の確認だけを実行する |
 | `scripts/test-load.sh` | 負荷試験 |
 | `scripts/sbom.sh` | SBOM（CycloneDX形式）を `sbom/` に出力する |
 
