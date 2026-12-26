@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from datetime import timedelta
 from typing import Any
 from urllib.parse import quote
 
@@ -13,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from app import maintenance, views
 from app.models import Channel, ChannelView, User
+from app.throttle import Quota
 
 ALICE, CAROL = "alice", "carol"
 
@@ -433,6 +435,57 @@ def test_channel_member_limit(
     body = {"name": "", "member_ids": [bob.user_id]}
     assert alice.post("/api/channels", json=body).status_code == 400
     assert alice.get("/api/channels").json() == []
+
+
+def test_channel_creation_is_limited_per_hour(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    world.ctx.new_channels = Quota(2, timedelta(hours=1))
+    # 失敗した操作は数えない
+    unknown = {"name": "", "member_ids": [9999]}
+    for _ in range(3):
+        assert alice.post("/api/channels", json=unknown).status_code == 400
+    world.channel(alice)
+    world.clock.advance(minutes=30)
+    world.channel(alice)
+    refused = alice.post("/api/channels", json={"name": ""})
+    assert refused.status_code == 429
+    assert "1時間に2件まで" in refused.json()["detail"]
+    assert len(alice.get("/api/channels").json()) == 2
+    # 他の人と、アプリの管理者には影響しない
+    world.channel(bob)
+    for _ in range(3):
+        world.channel(admin)
+    world.clock.advance(minutes=30)
+    world.channel(alice)
+    assert alice.post("/api/channels", json={"name": ""}).status_code == 429
+
+
+def test_invitations_are_limited_per_hour(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    world.ctx.invitations = Quota(3, timedelta(hours=1))
+    carol = world.member(admin, CAROL)
+    channel = world.channel(alice, bob, carol)
+    url = f"/api/channels/{channel}"
+    # 参加中の人は招待の数に入れない
+    again = alice.post(f"{url}/invite", json={"user_ids": [bob.user_id, carol.user_id]})
+    assert again.json() == {"invited": 0}
+    both = {"name": "", "member_ids": [bob.user_id, carol.user_id]}
+    refused = alice.post("/api/channels", json=both)
+    assert refused.status_code == 429
+    assert "1時間に延べ3人まで" in refused.json()["detail"]
+    # 断られた分は数えず、残りの1人は招待できる
+    alice.post(f"{url}/remove", json={"user_id": bob.user_id})
+    invited = {"user_ids": [bob.user_id]}
+    assert alice.post(f"{url}/invite", json=invited).json() == {"invited": 1}
+    alice.post(f"{url}/remove", json={"user_id": bob.user_id})
+    assert alice.post(f"{url}/invite", json=invited).status_code == 429
+    assert carol.post(f"{url}/invite", json=invited).json() == {"invited": 1}
+    world.clock.advance(hours=1)
+    maintenance.run_once(world.ctx)
+    assert world.ctx.invitations._used == {}
+    world.channel(alice, bob, carol)
 
 
 def test_view_is_logged_once_with_range(world: World, alice: Browser, bob: Browser) -> None:

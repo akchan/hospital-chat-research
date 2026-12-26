@@ -57,6 +57,8 @@ class Settings:
     unposted_bytes_per_user: int = 500 * 1024 * 1024
     uploads_per_user: int = 2
     bulk_download_window: timedelta = timedelta(minutes=10)
+    channels_per_hour: int = 30
+    invitations_per_hour: int = 2000
 
     clamav_host: str = "clamav"
     clamav_port: int = 3310

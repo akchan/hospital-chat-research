@@ -1,4 +1,4 @@
-"""接続元ごとの失敗回数の制限。プロセスを再起動すると0に戻る。"""
+"""回数の制限。メモリ上で数え、プロセスを再起動すると0に戻る。"""
 
 from __future__ import annotations
 
@@ -92,3 +92,33 @@ class RateCounter:
         with self._lock:
             for key in [k for k, v in self._times.items() if not v or v[-1] <= now - self._window]:
                 del self._times[key]
+
+
+class Quota:
+    """一定時間内の合計に上限を設ける。上限を超える操作は、数えずに断る。"""
+
+    def __init__(self, limit: int, window: timedelta) -> None:
+        self.limit = limit
+        self._window = window
+        self._used: dict[int, deque[tuple[datetime, int]]] = {}
+        self._lock = Lock()
+
+    def allows(self, key: int, now: datetime, amount: int = 1) -> bool:
+        with self._lock:
+            used = self._used.get(key, ())
+            current = sum(count for at, count in used if at > now - self._window)
+            return current + amount <= self.limit
+
+    def add(self, key: int, now: datetime, amount: int = 1) -> None:
+        if amount == 0:
+            return
+        with self._lock:
+            self._used.setdefault(key, deque()).append((now, amount))
+
+    def cleanup(self, now: datetime) -> None:
+        with self._lock:
+            for key, used in list(self._used.items()):
+                while used and used[0][0] <= now - self._window:
+                    used.popleft()
+                if not used:
+                    del self._used[key]

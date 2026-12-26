@@ -30,7 +30,8 @@ from app.channels import (
     transfer_owner,
     visible_message,
 )
-from app.deps import COOKIE, Ctx, Ready, find_session
+from app.context import Context
+from app.deps import COOKIE, Auth, Ctx, Ready, find_session
 from app.hub import RECONNECT
 from app.models import Channel, Membership, Message, Reaction, StoredFile, User
 from app.schemas import (
@@ -199,11 +200,27 @@ def _title(names: list[str], count: int) -> str:
     return "、".join(names) + (f" ほか{rest}人" if rest > 0 else "")
 
 
+def _check_quota(ctx: Context, auth: Auth, *, invited: int, creating: bool = False) -> None:
+    """招待には承諾が要らないため、1人が他の人の一覧に加えられる量を抑える。"""
+    # 導入時に管理者が部署ごとのチャンネルを用意する作業は制限しない
+    if auth.is_admin:
+        return
+    if creating and not ctx.new_channels.allows(auth.user_id, ctx.now()):
+        limit = f"チャンネルの作成は、1人につき1時間に{ctx.new_channels.limit}件までです"
+    elif not ctx.invitations.allows(auth.user_id, ctx.now(), invited):
+        limit = f"招待は、1人につき1時間に延べ{ctx.invitations.limit:,}人までです"
+    else:
+        return
+    raise HTTPException(429, f"{limit}。時間をおいてやり直してください")
+
+
 @router.post("/channels", status_code=201)
 def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     name = optional_name(body.name)
     with ctx.db.write() as db:
         users = approved_users(db, [auth.user_id, *body.member_ids])
+        invited = len(users) - 1
+        _check_quota(ctx, auth, invited=invited, creating=True)
         channel = Channel(
             name=name, created_by=auth.user_id, owner_id=auth.user_id, created_at=ctx.now()
         )
@@ -220,6 +237,9 @@ def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
             target=f"channel:{channel.id}",
             members=sorted(user.id for user in users),
         )
+        # 続けて届いた作成が確認をすり抜けないよう、書き込みのロックを持つ間に数える
+        ctx.new_channels.add(auth.user_id, ctx.now())
+        ctx.invitations.add(auth.user_id, ctx.now(), invited)
     notify(ctx, [user.id for user in users], channel.id)
     return {"id": channel.id}
 
@@ -276,6 +296,7 @@ def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str
         membership(db, channel_id, auth.user_id)
         current = set(member_ids(db, channel_id))
         users = [u for u in approved_users(db, body.user_ids) if u.id not in current]
+        _check_quota(ctx, auth, invited=len(users))
         for user in users:
             event = post_event(ctx, db, channel_id, "invited", auth.user_id, user.id)
             # 招待された時点以降だけを見られるようにする
@@ -290,6 +311,7 @@ def invite(channel_id: int, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str
                 target=f"channel:{channel_id}",
                 user=user.id,
             )
+        ctx.invitations.add(auth.user_id, ctx.now(), len(users))
         targets = member_ids(db, channel_id)
     notify(ctx, targets, channel_id)
     return {"invited": len(users)}

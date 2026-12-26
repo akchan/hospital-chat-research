@@ -11,7 +11,7 @@ from app.db import Database
 from app.hub import Hub
 from app.scanner import Scanner
 from app.security import SecretBox
-from app.throttle import FailureThrottle, RateCounter, RecentlySeen
+from app.throttle import FailureThrottle, Quota, RateCounter, RecentlySeen
 from app.uploads import UploadGate
 from app.views import ViewBuffer
 
@@ -29,6 +29,8 @@ class Context:
     password_checks: FailureThrottle
     downloads: RateCounter
     previews: RateCounter
+    new_channels: Quota
+    invitations: Quota
     uploads: UploadGate
     partial_reads: RecentlySeen
     views: ViewBuffer

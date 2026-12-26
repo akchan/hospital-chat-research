@@ -49,6 +49,8 @@ def run_once(ctx: Context) -> None:
     ctx.downloads.cleanup(now)
     ctx.previews.cleanup(now)
     ctx.partial_reads.cleanup(now)
+    ctx.new_channels.cleanup(now)
+    ctx.invitations.cleanup(now)
 
 
 def remove_unreferenced(ctx: Context) -> None:

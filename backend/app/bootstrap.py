@@ -19,7 +19,7 @@ from app.hub import Hub
 from app.models import User
 from app.scanner import ClamdScanner, Scanner
 from app.schemas import clean_login_id
-from app.throttle import FailureThrottle, RateCounter, RecentlySeen
+from app.throttle import FailureThrottle, Quota, RateCounter, RecentlySeen
 from app.uploads import UploadGate
 from app.views import ViewBuffer
 
@@ -56,6 +56,8 @@ def build_context(
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         password_checks=FailureThrottle(20, settings.lock_duration),
         previews=RateCounter(settings.bulk_preview_limit, settings.bulk_download_window),
+        new_channels=Quota(settings.channels_per_hour, timedelta(hours=1)),
+        invitations=Quota(settings.invitations_per_hour, timedelta(hours=1)),
         uploads=UploadGate(settings),
         downloads=RateCounter(settings.bulk_download_limit, settings.bulk_download_window),
         partial_reads=RecentlySeen(timedelta(minutes=5)),
