@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from typing import Any
 from urllib.parse import quote
 
 import pytest
 from conftest import MEMBER, Browser, World
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
 
 from app import maintenance, views
@@ -249,6 +250,38 @@ def test_rename_and_default_title(world: World, alice: Browser, bob: Browser) ->
     bob.patch(f"/api/channels/{channel}", json={"name": "3階病棟"})
     assert alice.get("/api/channels").json()[0]["title"] == "3階病棟"
     assert alice.patch(f"/api/channels/{channel}", json={"name": "a\u202eb"}).status_code == 400
+
+
+def test_channel_list_does_not_load_every_member(
+    world: World, admin: Browser, alice: Browser, bob: Browser
+) -> None:
+    others = [world.member(admin, f"n{n:04}") for n in range(6)]
+    unnamed = world.channel(alice, bob)
+    for user in others:
+        alice.post(f"/api/channels/{unnamed}/invite", json={"user_ids": [user.user_id]})
+    named = world.channel(alice, *others, name="3階病棟")
+    others[0].post(f"/api/channels/{unnamed}/leave")
+    executed: list[tuple[str, tuple]] = []
+
+    def remember(*args: Any) -> None:
+        executed.append((args[2], args[3]))
+
+    event.listen(world.ctx.db.read_engine, "before_cursor_execute", remember)
+    result = alice.get("/api/channels").json()
+    event.remove(world.ctx.db.read_engine, "before_cursor_execute", remember)
+
+    assert [(c["id"], c["title"], c["member_count"]) for c in result] == [
+        (unnamed, "職員bob、職員n0001、職員n0002、職員n0003 ほか2人", 7),
+        (named, "3階病棟", 7),
+    ]
+    with world.ctx.db.read() as db:
+        rows = [
+            len(db.connection().exec_driver_sql(statement, parameters).all())
+            for statement, parameters in executed
+            if statement.startswith("SELECT")
+        ]
+    # 名前のないチャンネルの氏名4人分が最も多い
+    assert max(rows) == 4
 
 
 def test_channel_can_be_created_alone(world: World, alice: Browser, bob: Browser) -> None:

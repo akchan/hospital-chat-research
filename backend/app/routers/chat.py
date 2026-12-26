@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, aliased
 
 from app import audit, views
 from app.channels import (
@@ -141,18 +142,16 @@ def list_channels(ctx: Ctx, auth: Ready) -> list[dict[str, Any]]:
                 )
             )
         }
-        names: dict[int, list[str]] = {}
-        counts: dict[int, int] = {}
-        for channel_id, user_id, name in db.execute(
-            select(Membership.channel_id, User.id, User.display_name)
-            .join(User, User.id == Membership.user_id)
-            .where(Membership.channel_id.in_(channel_ids), Membership.left_at.is_(None))
-            .order_by(Membership.id)
-        ):
-            counts[channel_id] = counts.get(channel_id, 0) + 1
-            shown = names.setdefault(channel_id, [])
-            if user_id != auth.user_id and len(shown) < 4:
-                shown.append(name)
+        counts = {
+            channel_id: count
+            for channel_id, count in db.execute(
+                select(Membership.channel_id, func.count())
+                .where(Membership.channel_id.in_(channel_ids), Membership.left_at.is_(None))
+                .group_by(Membership.channel_id)
+            )
+        }
+        unnamed = [channel.id for channel, _ in rows if channel.name is None]
+        names = _first_names(db, unnamed, auth.user_id)
     result = [
         {
             "id": channel.id,
@@ -167,6 +166,30 @@ def list_channels(ctx: Ctx, auth: Ready) -> list[dict[str, Any]]:
         for channel, member in rows
     ]
     return sorted(result, key=lambda item: str(item["last_at"]), reverse=True)
+
+
+def _first_names(db: Session, channel_ids: list[int], me: int) -> dict[int, list[str]]:
+    """チャンネルごとに、自分を除いて参加の早い順に4人までの氏名。"""
+    member = aliased(Membership)
+    # 大人数のチャンネルで全員を読み込まないよう、チャンネルごとに件数を絞る
+    first = (
+        select(member.id)
+        .where(member.channel_id == Channel.id, member.left_at.is_(None), member.user_id != me)
+        .order_by(member.id)
+        .limit(4)
+        .correlate(Channel)
+    )
+    names: dict[int, list[str]] = {}
+    for channel_id, name in db.execute(
+        select(Channel.id, User.display_name)
+        .select_from(Channel)
+        .join(Membership, Membership.id.in_(first))
+        .join(User, User.id == Membership.user_id)
+        .where(Channel.id.in_(channel_ids))
+        .order_by(Membership.id)
+    ):
+        names.setdefault(channel_id, []).append(name)
+    return names
 
 
 def _title(names: list[str], count: int) -> str:
