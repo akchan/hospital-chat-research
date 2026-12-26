@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 from conftest import MEMBER, PASSWORD, FakeClock, FakeScanner, World
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
+from sqlalchemy.orm import Session
 
 from app import backup, cli, testdata
 from app.main import create_app
@@ -213,20 +214,21 @@ def test_replaced_key_requires_new_enrollment(
         assert after.login(after.browser(), MEMBER) == "enroll_totp"
 
 
-def test_failed_key_replacement_keeps_the_old_key(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_failed_key_replacement_keeps_the_old_key(world: World) -> None:
     settings, admin = world.ctx.settings, world.admin()
     old_key = settings.key_path.read_bytes()
     world.ctx.db.close()
 
-    def fail(*_: object, **__: object) -> None:
+    def fail(_: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(cli.audit, "record", fail)
-    with pytest.raises(OSError, match="No space"):
-        cli.replace_key(settings, world.ctx.now())
-    monkeypatch.undo()
+    # 容量不足は、変更をまとめて書き込むコミットのときに起きる
+    event.listen(Session, "before_commit", fail)
+    try:
+        with pytest.raises(backup.BackupError, match="もう一度"):
+            cli.replace_key(settings, world.ctx.now())
+    finally:
+        event.remove(Session, "before_commit", fail)
     assert settings.key_path.read_bytes() == old_key
     app = create_app(settings, clock=world.clock, scanner=FakeScanner(), background=False)
     with TestClient(app):

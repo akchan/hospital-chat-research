@@ -9,6 +9,7 @@ import sys
 from datetime import datetime
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import audit, backup, security, testdata
 from app.bootstrap import build_context, migrate
@@ -72,7 +73,12 @@ def replace_key(settings: Settings, now: datetime) -> int:
                 user.totp_secret = box.encrypt(security.new_totp_secret(), user_context(user.id))
             db.execute(delete(LoginSession))
             audit.record(db, now, "key.replaced", actor_id=None, ip=None, users=len(users))
-            os.replace(incoming, settings.key_path)
+        # DBへの書き込みに失敗したときは、元の鍵と登録をそのまま使えるようにする
+        os.replace(incoming, settings.key_path)
+    except (OSError, SQLAlchemyError) as error:
+        raise backup.BackupError(
+            f"鍵の交換に失敗しました: {error}\nAPIを起動する前に、もう一度実行してください"
+        ) from error
     finally:
         database.close()
     return len(users)

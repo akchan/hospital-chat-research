@@ -93,7 +93,8 @@ docker compose cp api:/backups/backup-20270101T170000Z /mnt/backup/
 鍵はバックアップに含まれません。DBと鍵が同時に漏れると、二要素認証の秘密鍵を解読されるためです。初回起動の後に1度だけ取り出し、バックアップとは別の場所（金庫に入れた媒体など）に保管します。
 
 ```sh
-docker compose cp api:/keys ./keys-copy
+mkdir -p -m 700 keys-copy
+docker compose cp api:/keys/totp.key ./keys-copy/totp.key
 ```
 
 取り出したものを保管場所に移したら、サーバに残った `keys-copy` は削除します。
@@ -269,6 +270,8 @@ docker compose up --detach --wait
    docker compose run --rm --no-deps api python -m app.cli replace-key
    docker compose up --detach --wait
    ```
+
+   交換に失敗したと表示されたら、起動する前にもう一度 `replace-key` を実行します。
 
 2. 管理者の1人が `recover-admin` で仮パスワードを受け取り（4.4）、ログインして認証アプリを登録し直します。
 
