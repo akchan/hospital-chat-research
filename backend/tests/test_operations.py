@@ -165,7 +165,9 @@ def test_recover_admin(world: World, capsys: pytest.CaptureFixture[str]) -> None
 def test_recovered_admin_takes_over_channels(world: World) -> None:
     admin = world.admin()
     member, second = world.member(admin, MEMBER), world.member(admin, "n0002")
-    admin.post(f"/api/admin/users/{second.user_id}/admin", json={"is_admin": True})
+    admin.post(
+        f"/api/admin/users/{second.user_id}/admin", json={"is_admin": True, **world.reauth(admin)}
+    )
     channel = world.channel(second, member)
     # 停止しても退出しない、前のバージョンで停止した状態
     with world.ctx.db.write() as db:

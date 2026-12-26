@@ -18,6 +18,7 @@ logger = logging.getLogger("audit")
 ATTENTION = {
     "login.locked",
     "login.ip_blocked",
+    "reauth.blocked",
     "admin.granted",
     "password.reset",
     "totp.reset",

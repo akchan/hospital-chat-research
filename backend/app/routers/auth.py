@@ -26,6 +26,7 @@ from app.deps import (
 )
 from app.models import LoginSession, RegistrationToken, TokenBatch, User
 from app.schemas import CodeBody, LoginBody, PasswordBody, RegisterBody
+from app.verification import match_code, user_context
 from app.workers import uses_password_hash
 
 router = APIRouter(prefix="/api")
@@ -43,10 +44,6 @@ def _allow_password_check(ctx: Context, key: str) -> bool:
         return False
     ctx.password_checks.fail(key, ctx.now())
     return True
-
-
-def _user_context(user_id: int) -> str:
-    return f"totp:{user_id}"
 
 
 def _ip_failure(ctx: Context, ip: str, kind: str) -> None:
@@ -244,12 +241,7 @@ def verify_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession) 
     with ctx.db.write() as db:
         session = own_session(db, auth)
         user = db.get_one(User, auth.user_id)
-        step = None
-        if user.totp_secret:
-            secret = ctx.box.decrypt(user.totp_secret, _user_context(user.id))
-            step = security.match_totp(
-                secret, body.code.strip(), ctx.now().timestamp(), user.totp_last_step
-            )
+        step = match_code(ctx, user, body.code)
         if step is not None:
             user.totp_last_step = step
             token = rotate_session(ctx, db, session, totp_verified=True)
@@ -293,7 +285,7 @@ def activate_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession
         step = security.match_totp(secret, body.code.strip(), ctx.now().timestamp(), 0)
         if step is None:
             raise HTTPException(400, CODE_FAILED)
-        user.totp_secret = ctx.box.encrypt(secret, _user_context(user.id))
+        user.totp_secret = ctx.box.encrypt(secret, user_context(user.id))
         user.totp_last_step = step
         # 登録前から残っている他のログインは使えなくする
         others = LoginSession.user_id == user.id, LoginSession.id != session.id
@@ -403,4 +395,6 @@ def me(ctx: Ctx, auth: AnySession) -> dict[str, Any]:
         "department": user.department,
         "is_admin": user.is_admin and auth.step == "ready",
         "has_applications": bool(waiting) and auth.step == "ready",
+        # 管理者の重要な操作で、本人確認のために入力するもの
+        "reauth": "code" if ctx.settings.totp_required else "password",
     }

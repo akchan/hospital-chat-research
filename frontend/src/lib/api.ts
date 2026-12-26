@@ -62,6 +62,8 @@ export interface Me {
   department: string;
   is_admin: boolean;
   has_applications: boolean;
+  /** 管理者の重要な操作で、本人確認のために入力するもの */
+  reauth: "code" | "password";
 }
 
 export interface Person {

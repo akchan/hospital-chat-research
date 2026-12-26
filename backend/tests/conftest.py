@@ -128,13 +128,18 @@ class World:
         assert response.json() == {"step": "ready"}
         browser.user_id = browser.get("/api/me").json()["id"]
 
+    def reauth(self, admin: Browser) -> dict[str, str]:
+        """管理者の重要な操作に付ける、操作者本人の未使用のコード。"""
+        return {"credential": self.code(admin.secret)}
+
     def token(self, admin: Browser) -> str:
-        response = admin.post("/api/admin/token-batches", json={"count": 1})
+        response = admin.post("/api/admin/token-batches", json={"count": 1, **self.reauth(admin)})
+        assert response.status_code == 201, response.text
         return str(response.json()["tokens"][0])
 
     def register(self, admin: Browser, login_id: str, **changes: Any) -> Any:
         body = {
-            "token": self.token(admin),
+            "token": changes.pop("token", None) or self.token(admin),
             "login_id": login_id,
             "display_name": f"職員{login_id}",
             "department": "看護部",

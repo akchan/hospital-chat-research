@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { ReauthField } from "./parts";
 import { Alert, Button, Dialog, Field, Input } from "@/components/ui";
 import { api, errorMessage, type AdminUser } from "@/lib/api";
 import { leaveApp } from "@/lib/session";
@@ -11,9 +12,11 @@ interface Action {
   title: string;
   text: string;
   path: string;
-  body?: unknown;
+  body?: Record<string, unknown>;
   /** 本人確認の方法を入力させ、監査ログに残す */
   identity?: boolean;
+  /** 操作している管理者本人のコードかパスワードを入力させる */
+  reauth?: boolean;
   /** 自分に対して行うと、ログインし直しが必要になる */
   endsSession?: boolean;
   destructive?: boolean;
@@ -21,7 +24,7 @@ interface Action {
   done: string;
 }
 
-function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
+function actionsFor(user: AdminUser, isSelf: boolean, channels: number | undefined): Action[] {
   const list: (Action | false)[] = [
     user.status === "approved" && {
       key: "suspend",
@@ -62,28 +65,29 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
       endsSession: true,
       done: "全端末からログアウトさせました",
     },
-    {
+    !isSelf && {
       key: "reset-password",
       label: "パスワードをリセット",
       title: "適切に本人確認を行いましたか？",
       text: "仮パスワードを発行します。以前のパスワードは使えなくなり、すべての端末からログアウトされます。",
       path: "reset-password",
       identity: true,
-      endsSession: true,
+      reauth: true,
       destructive: true,
       done: "仮パスワードを発行しました",
     },
-    user.totp && {
-      key: "reset-totp",
-      label: "二要素認証を解除",
-      title: "適切に本人確認を行いましたか？",
-      text: "登録済みの認証アプリを使えなくします。次にログインしたとき、二要素認証を登録し直します。",
-      path: "reset-totp",
-      identity: true,
-      endsSession: true,
-      destructive: true,
-      done: "二要素認証を解除しました",
-    },
+    !isSelf &&
+      user.totp && {
+        key: "reset-totp",
+        label: "二要素認証を解除",
+        title: "適切に本人確認を行いましたか？",
+        text: "登録済みの認証アプリを使えなくします。次にログインしたとき、二要素認証を登録し直します。",
+        path: "reset-totp",
+        identity: true,
+        reauth: true,
+        destructive: true,
+        done: "二要素認証を解除しました",
+      },
     user.locked && {
       key: "unlock",
       label: "ログイン制限を解除",
@@ -100,6 +104,7 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
           text: "管理画面を使えなくなります。",
           path: "admin",
           body: { is_admin: false },
+          reauth: true,
           destructive: true,
           done: "管理者権限を解除しました",
         }
@@ -110,6 +115,7 @@ function actionsFor(user: AdminUser, channels: number | undefined): Action[] {
           text: "ユーザの承認や停止、パスワードのリセット、監査ログの閲覧ができるようになります。",
           path: "admin",
           body: { is_admin: true },
+          reauth: true,
           done: "管理者権限を付与しました",
         },
   ];
@@ -128,6 +134,7 @@ export function UserDialog({
   const client = useQueryClient();
   const [action, setAction] = useState<Action | null>(null);
   const [confirmation, setConfirmation] = useState("");
+  const [credential, setCredential] = useState("");
   const [done, setDone] = useState<string | null>(null);
   const [password, setPassword] = useState<string | null>(null);
   const channels = useQuery({
@@ -139,14 +146,17 @@ export function UserDialog({
       api<{ password?: string }>(
         "POST",
         `/admin/users/${user.id}/${target.path}`,
-        target.identity ? { confirmation } : target.body,
+        target.reauth
+          ? { ...target.body, ...(target.identity && { confirmation }), credential }
+          : target.body,
       ),
+    onError: () => setCredential(""),
     onSuccess: async (result, target) => {
       setPassword(result.password ?? null);
       setDone(target.done);
       setAction(null);
       setConfirmation("");
-      if (isSelf && target.endsSession && !result.password) leaveApp();
+      if (isSelf && target.endsSession) leaveApp();
       await client.invalidateQueries({ queryKey: ["admin"] });
       await client.invalidateQueries({ queryKey: ["me"] });
     },
@@ -182,6 +192,9 @@ export function UserDialog({
                 />
               )}
             </Field>
+          )}
+          {action.reauth && (
+            <ReauthField value={credential} onChange={setCredential} autoFocus={!action.identity} />
           )}
           {run.isError && <Alert>{errorMessage(run.error)}</Alert>}
           <div className="flex justify-end gap-2">
@@ -227,7 +240,7 @@ export function UserDialog({
         </dl>
         <ProfileForm user={user} onSaved={() => setDone("氏名と所属を変更しました")} />
         <div className="grid grid-cols-2 gap-2 border-t pt-4">
-          {actionsFor(user, channels.data?.count).map((item) => (
+          {actionsFor(user, isSelf, channels.data?.count).map((item) => (
             <Button
               key={item.key}
               variant="outline"
@@ -237,6 +250,7 @@ export function UserDialog({
                 run.reset();
                 setDone(null);
                 setPassword(null);
+                setCredential("");
                 setAction(item);
               }}
             >

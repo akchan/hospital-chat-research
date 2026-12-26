@@ -27,6 +27,7 @@ class Context:
     scanner: Scanner
     inspector: Inspector
     login_throttle: FailureThrottle
+    reauth_throttle: FailureThrottle
     token_throttle: FailureThrottle
     password_checks: FailureThrottle
     downloads: RateCounter

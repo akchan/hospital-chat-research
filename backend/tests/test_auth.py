@@ -62,7 +62,7 @@ def test_token_accepts_only_one_of_simultaneous_requests(world: World, admin: Br
 
 
 def test_expired_and_revoked_tokens_are_rejected(world: World, admin: Browser) -> None:
-    batch = admin.post("/api/admin/token-batches", json={"count": 2}).json()
+    batch = admin.post("/api/admin/token-batches", json={"count": 2, **world.reauth(admin)}).json()
     admin.post(f"/api/admin/token-batches/{batch['id']}/revoke")
     assert world.register(admin, MEMBER, token=batch["tokens"][0]).status_code == 400
     token = world.token(admin)
@@ -295,8 +295,9 @@ def test_logout_all(world: World, admin: Browser) -> None:
 def test_password_reset_flow(world: World, admin: Browser) -> None:
     member = world.member(admin, MEMBER)
     url = f"/api/admin/users/{member.user_id}/reset-password"
-    assert admin.post(url, json={"confirmation": " "}).status_code == 422
-    password = admin.post(url, json={"confirmation": "職員証を対面で確認"}).json()["password"]
+    assert admin.post(url, json={"confirmation": " ", **world.reauth(admin)}).status_code == 422
+    body = {"confirmation": "職員証を対面で確認", **world.reauth(admin)}
+    password = admin.post(url, json=body).json()["password"]
     assert member.get("/api/me").status_code == 401
     browser = world.browser()
     assert world.login(browser, MEMBER, password) == "totp"
@@ -312,7 +313,8 @@ def test_password_reset_flow(world: World, admin: Browser) -> None:
 def test_temporary_password_expires(world: World, admin: Browser) -> None:
     member = world.member(admin, MEMBER)
     password = admin.post(
-        f"/api/admin/users/{member.user_id}/reset-password", json={"confirmation": "対面"}
+        f"/api/admin/users/{member.user_id}/reset-password",
+        json={"confirmation": "対面", **world.reauth(admin)},
     ).json()["password"]
     world.clock.advance(hours=24)
     response = world.try_login(world.browser(), MEMBER, password)
@@ -321,7 +323,8 @@ def test_temporary_password_expires(world: World, admin: Browser) -> None:
 
 def test_totp_reset_requires_enrollment_again(world: World, admin: Browser) -> None:
     member = world.member(admin, MEMBER)
-    admin.post(f"/api/admin/users/{member.user_id}/reset-totp", json={"confirmation": "対面"})
+    body = {"confirmation": "対面", **world.reauth(admin)}
+    admin.post(f"/api/admin/users/{member.user_id}/reset-totp", json=body)
     assert member.get("/api/me").status_code == 401
     assert world.login(world.browser(), MEMBER) == "enroll_totp"
 
@@ -339,7 +342,8 @@ def test_cross_origin_requests_are_rejected(
 ) -> None:
     headers = {} if origin is None else {"Origin": origin}
     admin.headers.pop("Origin")
-    response = admin.post("/api/admin/token-batches", json={"count": 1}, headers=headers)
+    body = {"count": 1, **world.reauth(admin)}
+    response = admin.post("/api/admin/token-batches", json=body, headers=headers)
     assert response.status_code == 403
 
 
@@ -367,7 +371,8 @@ def test_ended_session_never_becomes_someone_elses(
     """認証と処理の間に、自分のログアウトと他人のログインが割り込んでも、他人にならない。"""
     member = world.member(admin, MEMBER)
     if not enrolled:
-        admin.post(f"/api/admin/users/{member.user_id}/reset-totp", json={"confirmation": "対面"})
+        body = {"confirmation": "対面", **world.reauth(admin)}
+        admin.post(f"/api/admin/users/{member.user_id}/reset-totp", json=body)
     attacker, victim = world.browser(), world.browser("10.0.0.99")
     world.login(attacker, MEMBER)
     same = world.browser()

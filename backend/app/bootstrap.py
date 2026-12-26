@@ -59,6 +59,7 @@ def build_context(
         scanner=scanner or ClamdScanner(settings.clamav_host, settings.clamav_port),
         inspector=inspector or SocketInspector(),
         login_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
+        reauth_throttle=FailureThrottle(settings.account_failure_limit, settings.lock_duration),
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         password_checks=FailureThrottle(20, settings.lock_duration),
         previews=RateCounter(settings.bulk_preview_limit, settings.bulk_download_window),

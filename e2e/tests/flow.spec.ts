@@ -13,6 +13,7 @@ import {
   newPassword,
   register,
   saveState,
+  saveTokens,
   send,
   watch,
 } from "./helpers.js";
@@ -34,6 +35,7 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
   const alice = newAccount("a0001", "青木 一");
   const bob = newAccount("b0002", "馬場 二");
   const carol = newAccount("c0003", "千葉 三");
+  let spareTokens: string[] = [];
 
   await test.step("初回起動：ログに出力された仮パスワードで管理者がログインする", async () => {
     const first = process.env.FIRST_ADMIN_PASSWORD;
@@ -58,7 +60,8 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
   });
 
   await test.step("ユーザ登録：トークンで申請し、承認されるまで使えない", async () => {
-    const tokens = await issueTokens(adminPage, 3);
+    const tokens = await issueTokens(adminPage, admin, 5);
+    spareTokens = tokens.slice(3);
     await register(alicePage, tokens[0] ?? "", alice, "看護部");
     await register(bobPage, tokens[1] ?? "", bob, "薬剤部");
     await register(carolPage, tokens[2] ?? "", carol, "放射線部");
@@ -228,4 +231,5 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
   await saveState("admin", adminPage.context(), admin);
   await saveState("alice", alicePage.context(), alice);
   await saveState("bob", bobPage.context(), bob);
+  saveTokens(spareTokens);
 });

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Cell, Table } from "./parts";
+import { Cell, ReauthField, Table } from "./parts";
 import { Alert, Badge, Button, Card, ConfirmDialog, Dialog, Field, Input } from "@/components/ui";
 import { api, errorMessage, type TokenBatch } from "@/lib/api";
 import { formatDateTime, saveCsv } from "@/lib/utils";
@@ -14,6 +14,7 @@ interface Issued {
 export function Tokens() {
   const client = useQueryClient();
   const [count, setCount] = useState("10");
+  const [credential, setCredential] = useState("");
   const [issued, setIssued] = useState<Issued | null>(null);
   const [revoking, setRevoking] = useState<TokenBatch | null>(null);
   const batches = useQuery({
@@ -22,8 +23,11 @@ export function Tokens() {
   });
   const refresh = () => client.invalidateQueries({ queryKey: ["admin", "tokens"] });
   const issue = useMutation({
-    mutationFn: () => api<Issued>("POST", "/admin/token-batches", { count: Number(count) }),
+    mutationFn: () =>
+      api<Issued>("POST", "/admin/token-batches", { count: Number(count), credential }),
+    onError: () => setCredential(""),
     onSuccess: async (result) => {
+      setCredential("");
       setIssued(result);
       await refresh();
     },
@@ -43,7 +47,7 @@ export function Tokens() {
           利用を申請する人に1つずつ、院内便など安全な方法で渡してください。トークンは1回だけ使えます。誰に渡したかはシステムに記録されません。
         </p>
         <form
-          className="flex items-end gap-3"
+          className="grid max-w-sm gap-4"
           onSubmit={(event) => {
             event.preventDefault();
             issue.mutate();
@@ -63,11 +67,12 @@ export function Tokens() {
               />
             )}
           </Field>
-          <Button type="submit" disabled={issue.isPending}>
+          <ReauthField value={credential} onChange={setCredential} />
+          {issue.isError && <Alert>{errorMessage(issue.error)}</Alert>}
+          <Button type="submit" className="justify-self-start" disabled={issue.isPending}>
             発行する
           </Button>
         </form>
-        {issue.isError && <Alert>{errorMessage(issue.error)}</Alert>}
       </Card>
       {batches.isError && <Alert>{errorMessage(batches.error)}</Alert>}
       <Table headers={["発行番号", "発行日時", "発行者", "期限", "使用済み", "状態", ""]}>

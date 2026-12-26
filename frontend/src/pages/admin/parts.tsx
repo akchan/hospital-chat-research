@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactNode } from "react";
-import { Button } from "@/components/ui";
+import { Button, Field, Input } from "@/components/ui";
+import { useMe } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 export function Table({ headers, children }: { headers: ReactNode[]; children: ReactNode }) {
@@ -23,6 +24,57 @@ export function Table({ headers, children }: { headers: ReactNode[]; children: R
 
 export function Cell({ className, ...props }: ComponentProps<"td">) {
   return <td className={cn("px-3 py-2 align-middle", className)} {...props} />;
+}
+
+/** 重要な操作の前に、操作している管理者本人のコードかパスワードを入力させる。 */
+export function ReauthField({
+  value,
+  onChange,
+  autoFocus,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  autoFocus?: boolean;
+}) {
+  if (useMe().data?.reauth === "password") {
+    return (
+      <Field label="あなたのパスワード" hint="操作しているのが本人であることを確認します">
+        {(props) => (
+          <Input
+            {...props}
+            type="password"
+            name="password"
+            autoComplete="current-password"
+            required
+            autoFocus={autoFocus}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        )}
+      </Field>
+    );
+  }
+  return (
+    <Field
+      label="あなたの6桁のコード"
+      hint="認証アプリに表示されているコードです。一度使ったコードは使えません"
+    >
+      {(props) => (
+        <Input
+          {...props}
+          inputMode="numeric"
+          name="code"
+          autoComplete="one-time-code"
+          required
+          autoFocus={autoFocus}
+          maxLength={7}
+          className="text-center font-mono text-lg tracking-widest"
+          value={value}
+          onChange={(event) => onChange(event.target.value.replace(/\s/g, ""))}
+        />
+      )}
+    </Field>
+  );
 }
 
 export function Pager({

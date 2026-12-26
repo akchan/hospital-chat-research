@@ -40,6 +40,8 @@ const ACTIONS: Record<string, string> = {
   "registration.approved": "登録を承認",
   "registration.rejected": "登録を却下",
   "registration.submitted": "登録を申請",
+  "reauth.failed": "本人確認に失敗",
+  "reauth.blocked": "本人確認を制限",
   "token.issued": "登録用トークンを発行",
   "token.revoked": "登録用トークンを失効",
   "totp.enrolled": "二要素認証を登録",

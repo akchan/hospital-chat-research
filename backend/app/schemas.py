@@ -95,7 +95,12 @@ class ReadBody(Body):
     message_id: Id
 
 
-class TokenIssueBody(Body):
+class ReauthBody(Body):
+    # 操作者本人の6桁コード。二要素認証を使わない設定では、操作者本人のパスワード
+    credential: RawPassword
+
+
+class TokenIssueBody(ReauthBody):
     count: Annotated[int, Field(ge=1, le=500)]
 
 
@@ -109,9 +114,9 @@ class ProfileBody(Body):
     department: Line50
 
 
-class AdminFlagBody(Body):
+class AdminFlagBody(ReauthBody):
     is_admin: bool
 
 
-class ConfirmationBody(Body):
+class ConfirmationBody(ReauthBody):
     confirmation: Annotated[str, Field(max_length=200), AfterValidator(clean_line)]

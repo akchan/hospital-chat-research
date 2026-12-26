@@ -4,12 +4,13 @@ import {
   createChannel,
   enroll,
   fillLogin,
-  issueTokens,
   loadAccount,
+  loadTokens,
   login,
   newAccount,
   newPage,
   newPassword,
+  nextCode,
   openAccount,
   register,
   send,
@@ -240,8 +241,7 @@ test("パスワードを変更すると、別の端末だけがログアウト�
   const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
   const [page, another] = [await newPage(browser), await newPage(browser)];
   const emi = newAccount("e0005", "江川 五");
-  const tokens = await issueTokens(admin, 1);
-  await register(page, tokens[0] ?? "", emi, "総務部");
+  await register(page, loadTokens()[0] ?? "", emi, "総務部");
   await approve(admin, [emi]);
   await fillLogin(page, emi.loginId, emi.password);
   await enroll(page, emi);
@@ -268,17 +268,18 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
   const admin = await (await browser.newContext({ storageState: statePath("admin") })).newPage();
   const page = await newPage(browser);
   const problems = [watch(admin), watch(page)];
+  // 管理者のコードを使うテストは、並行して実行されるなかでこの1つだけにする
+  const operator = loadAccount("admin");
   const dan = newAccount("d0004", "伊達 四");
 
-  const tokens = await issueTokens(admin, 1);
-  await register(page, tokens[0] ?? "", dan, "事務部");
+  await register(page, loadTokens()[1] ?? "", dan, "事務部");
   await approve(admin, [dan]);
   await fillLogin(page, dan.loginId, dan.password);
   await enroll(page, dan);
 
-  const manage = async () => {
+  const manage = async (target = dan) => {
     await admin.goto("/admin/users");
-    await admin.getByRole("button", { name: `${dan.name}（${dan.loginId}）を管理` }).click();
+    await admin.getByRole("button", { name: `${target.name}（${target.loginId}）を管理` }).click();
   };
 
   await test.step("全端末からログアウトすると、別の端末も使えなくなる", async () => {
@@ -292,13 +293,26 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
     await login(page, dan);
   });
 
-  await test.step("パスワードのリセットには、本人確認の方法の入力が必要", async () => {
+  await test.step("管理者は、自分のパスワードと二要素認証をリセットできない", async () => {
+    await manage(operator);
+    await expect(admin.getByRole("button", { name: "全端末からログアウト" })).toBeVisible();
+    await expect(admin.getByRole("button", { name: "パスワードをリセット" })).toHaveCount(0);
+    await expect(admin.getByRole("button", { name: "二要素認証を解除" })).toHaveCount(0);
+  });
+
+  await test.step("パスワードのリセットには、本人確認の方法と管理者のコードが必要", async () => {
     await manage();
     await admin.getByRole("button", { name: "パスワードをリセット" }).click();
     await expect(admin.getByRole("dialog")).toContainText("適切に本人確認を行いましたか？");
     const submit = admin.getByRole("button", { name: "パスワードをリセット" });
     await expect(submit).toBeDisabled();
     await admin.getByLabel("確認方法").fill("職員証を対面で確認");
+    const code = admin.getByLabel("あなたの6桁のコード");
+    await code.fill("000000");
+    await submit.click();
+    await expect(admin.getByRole("alert")).toContainText("次のコード");
+    await expect(code).toHaveValue("");
+    await code.fill(await nextCode(operator));
     await submit.click();
     const temporary = await admin.getByLabel("仮パスワード").innerText();
     await expect(page).toHaveURL(/\/login$/);
@@ -316,6 +330,7 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
     await manage();
     await admin.getByRole("button", { name: "二要素認証を解除" }).click();
     await admin.getByLabel("確認方法").fill("職員証を対面で確認");
+    await admin.getByLabel("あなたの6桁のコード").fill(await nextCode(operator));
     await admin.getByRole("button", { name: "二要素認証を解除" }).click();
     await expect(admin.getByText("二要素認証を解除しました")).toBeVisible();
     await fillLogin(page, dan.loginId, dan.password);

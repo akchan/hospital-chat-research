@@ -65,9 +65,10 @@ export async function openAccount(page: Page) {
   await page.getByRole("button", { name: "アカウント" }).click();
 }
 
-export async function issueTokens(admin: Page, count: number): Promise<string[]> {
+export async function issueTokens(admin: Page, account: Account, count: number): Promise<string[]> {
   await admin.goto("/admin/tokens");
   await admin.getByLabel("発行数（500まで）").fill(String(count));
+  await admin.getByLabel("あなたの6桁のコード").fill(await nextCode(account));
   await admin.getByRole("button", { name: "発行する" }).click();
   const list = admin.getByRole("list", { name: "発行したトークン" });
   await expect(list.getByRole("listitem")).toHaveCount(count);
@@ -140,6 +141,13 @@ export const statePath = (name: string) => path.join(STATE_DIR, `${name}.json`);
 
 export const loadAccount = (name: string): Account =>
   JSON.parse(readFileSync(path.join(STATE_DIR, `${name}.account.json`), "utf8")) as Account;
+
+/** 並行するテストが管理者の同じコードを使わないよう、トークンは先に発行しておく。 */
+export const saveTokens = (tokens: string[]) =>
+  writeFileSync(path.join(STATE_DIR, "tokens.json"), JSON.stringify(tokens));
+
+export const loadTokens = (): string[] =>
+  JSON.parse(readFileSync(path.join(STATE_DIR, "tokens.json"), "utf8")) as string[];
 
 export async function createChannel(page: Page, name: string, people: string[]) {
   await page.goto("/");

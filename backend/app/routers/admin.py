@@ -28,6 +28,7 @@ from app.schemas import (
     ProfileBody,
     TokenIssueBody,
 )
+from app.verification import reauthenticated
 from app.workers import heavy_query, uses_password_hash
 
 router = APIRouter(prefix="/api/admin")
@@ -91,10 +92,11 @@ def list_batches(ctx: Ctx, auth: Admin) -> list[dict[str, Any]]:
 
 
 @router.post("/token-batches", status_code=201)
+@uses_password_hash
 def issue_tokens(body: TokenIssueBody, ctx: Ctx, auth: Admin) -> dict[str, Any]:
     tokens = [security.new_registration_token() for _ in range(body.count)]
     now = ctx.now()
-    with ctx.db.write() as db:
+    with reauthenticated(ctx, auth, body.credential) as db:
         batch = TokenBatch(
             issued_at=now, issued_by=auth.user_id, expires_at=now + ctx.settings.token_ttl
         )
@@ -272,9 +274,11 @@ def decide(body: DecideBody, ctx: Ctx, auth: Admin) -> dict[str, int]:
 
 def _change(
     ctx: Context, auth: Auth, user_id: int, action: str, apply: Callable[[Session, User], None],
-    **detail: Any,
+    credential: str | None = None, **detail: Any,
 ) -> None:  # fmt: skip
-    with ctx.db.write() as db:
+    """credentialを渡すと、操作者の本人確認をしてから変更する。"""
+    opened = ctx.db.write() if credential is None else reauthenticated(ctx, auth, credential)
+    with opened as db:
         user = db.get(User, user_id)
         if user is None or user.status not in {"approved", "suspended"}:
             raise HTTPException(404, "ユーザが見つかりません")
@@ -342,13 +346,15 @@ def update_profile(user_id: Id, body: ProfileBody, ctx: Ctx, auth: Admin) -> dic
 
 
 @router.post("/users/{user_id}/admin")
+@uses_password_hash
 def set_admin(user_id: Id, body: AdminFlagBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
         if not body.is_admin:
             _keep_one_admin(db, user)
         user.is_admin = body.is_admin
 
-    _change(ctx, auth, user_id, "admin.granted" if body.is_admin else "admin.revoked", apply)
+    action = "admin.granted" if body.is_admin else "admin.revoked"
+    _change(ctx, auth, user_id, action, apply, body.credential)
     return {"ok": True}
 
 
@@ -369,9 +375,15 @@ def logout_user(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     return {"ok": True}
 
 
+def _reject_self(auth: Auth, user_id: int, message: str) -> None:
+    if user_id == auth.user_id:
+        raise HTTPException(409, message)
+
+
 @router.post("/users/{user_id}/reset-password")
 @uses_password_hash
 def reset_password(user_id: Id, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, str]:
+    _reject_self(auth, user_id, "自分のパスワードは、自分の氏名を押して開く画面で変更してください")
     password = security.new_temp_password()
     password_hash = security.hash_password(password)
     expires = ctx.now() + ctx.settings.temp_password_ttl
@@ -384,19 +396,31 @@ def reset_password(user_id: Id, body: ConfirmationBody, ctx: Ctx, auth: Admin) -
         user.locked_until = None
         end_sessions(db, user.id)
 
-    _change(ctx, auth, user_id, "password.reset", apply, confirmation=body.confirmation)
+    _change(
+        ctx, auth, user_id, "password.reset", apply, body.credential, confirmation=body.confirmation
+    )
     ctx.hub.close(user_id=user_id)
     return {"password": password, "expires_at": expires.isoformat()}
 
 
 @router.post("/users/{user_id}/reset-totp")
+@uses_password_hash
 def reset_totp(user_id: Id, body: ConfirmationBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+    _reject_self(
+        auth,
+        user_id,
+        "自分の二要素認証は解除できません。他の管理者に依頼するか、"
+        "サーバで復旧コマンド（recover-admin）を実行してください",
+    )
+
     def apply(db: Session, user: User) -> None:
         user.totp_secret = None
         user.totp_last_step = 0
         end_sessions(db, user.id)
 
-    _change(ctx, auth, user_id, "totp.reset", apply, confirmation=body.confirmation)
+    _change(
+        ctx, auth, user_id, "totp.reset", apply, body.credential, confirmation=body.confirmation
+    )
     ctx.hub.close(user_id=user_id)
     return {"ok": True}
 
