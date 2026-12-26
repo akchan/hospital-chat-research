@@ -44,10 +44,13 @@ def check_database(path: Path) -> None:
 def _stored_files(path: Path) -> list[tuple[str, int]]:
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
         files = list(db.execute("SELECT storage_name, size FROM files"))
-    for name, _ in files:
+    for name, size in files:
         # apiが乗っ取られてDBを書き換えられても、「../」などで以前のバックアップを上書きさせない
         if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
             raise BackupError(f"DBにある添付ファイルの保存名が正しくありません: {name!r}")
+        # 負の値があると、空き容量の確認で必要量が少なく計算される
+        if not isinstance(size, int) or size < 0:
+            raise BackupError(f"DBにある添付ファイルの大きさが正しくありません: {name}")
     return files
 
 
@@ -131,13 +134,8 @@ def _copy(settings: Settings, working: Path, now: datetime) -> None:
         target.execute("PRAGMA journal_mode=DELETE")
     missing = 0
     for name, size in _stored_files(copy):
-        source_path = settings.files_dir / name
         try:
-            status = source_path.lstat()
-            # 大きさは写す前に調べる。空き容量の確認では、DBに記録された大きさを使っている
-            if not stat.S_ISREG(status.st_mode) or status.st_size != size:
-                raise BackupError(f"添付ファイルが壊れているか、大きさが一致しません: {name}")
-            shutil.copyfile(source_path, working / "files" / name)
+            _copy_file(settings.files_dir, name, size, working / "files" / name)
         except FileNotFoundError:
             # DBを写したあとに投稿が削除された場合。バックアップ側からも登録を消す
             missing += 1
@@ -148,6 +146,25 @@ def _copy(settings: Settings, working: Path, now: datetime) -> None:
     (working / "manifest.json").write_text(
         json.dumps({"created_at": now.isoformat(), "files": count, "deleted_meanwhile": missing})
     )
+
+
+def _copy_file(directory: Path, name: str, size: int, target: Path) -> None:
+    """稼働中のapiが途中でリンクなどに差し替えても影響を受けないよう、開いたものを調べて写す。"""
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # O_NONBLOCKがないと、名前付きパイプを開いたときに待ち続ける
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as source, target.open("xb") as copied:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_size != size:
+            raise BackupError(f"添付ファイルが壊れているか、大きさが一致しません: {name}")
+        # 空き容量の確認で使った大きさを超えて書き込まない。短くなった場合は_check_filesで失敗する
+        while size > 0 and (chunk := source.read(min(MB, size))):
+            copied.write(chunk)
+            size -= len(chunk)
 
 
 def list_backups(settings: Settings) -> list[Path]:

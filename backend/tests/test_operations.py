@@ -123,11 +123,11 @@ def test_failed_backup_leaves_nothing(
     channel = world.channel(world.member(admin, MEMBER), admin)
     world.upload(admin, channel, b"content")
 
-    def copyfile(source: Path, target: Path) -> None:
+    def copy_file(directory: Path, name: str, size: int, target: Path) -> None:
         target.write_bytes(b"cont")
         raise cause
 
-    monkeypatch.setattr(shutil, "copyfile", copyfile)
+    monkeypatch.setattr(backup, "_copy_file", copy_file)
     with pytest.raises(raised):
         backup.backup(settings, world.ctx.now())
     assert list(settings.backup_dir.glob("backup-*")) == []
@@ -141,14 +141,14 @@ def test_leftovers_are_removed_but_not_a_running_backup(
     world.upload(admin, channel, b"content")
     leftover = settings.backup_dir / "backup-20260101T000000Z.partial"
     (leftover / "files").mkdir(parents=True)
-    now, copyfile = world.ctx.now(), shutil.copyfile
+    now, copy_file = world.ctx.now(), backup._copy_file
 
-    def start_another(source: Path, target: Path) -> None:
+    def start_another(directory: Path, name: str, size: int, target: Path) -> None:
         with pytest.raises(backup.BackupError, match="実行中"):
             backup.backup(settings, now + timedelta(minutes=1))
-        copyfile(source, target)
+        copy_file(directory, name, size, target)
 
-    monkeypatch.setattr(shutil, "copyfile", start_another)
+    monkeypatch.setattr(backup, "_copy_file", start_another)
     path = backup.backup(settings, now)
     assert not leftover.exists()
     assert list(settings.backup_dir.glob("backup-*")) == backup.list_backups(settings) == [path]
@@ -166,7 +166,19 @@ def test_backup_ignores_paths_outside_the_store(world: World) -> None:
     stored = settings.files_dir / name
     stored.unlink()
     stored.symlink_to(first / "chat.sqlite3")
+    with pytest.raises(backup.BackupError, match="バックアップに失敗"):
+        backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
+    stored.unlink()
+    os.mkfifo(stored)
     with pytest.raises(backup.BackupError, match="大きさが一致しません"):
+        backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
+    stored.unlink()
+    stored.write_bytes(b"larger than recorded")
+    with pytest.raises(backup.BackupError, match="大きさが一致しません"):
+        backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
+    with world.ctx.db.write() as db:
+        db.execute(update(StoredFile).values(size=-1))
+    with pytest.raises(backup.BackupError, match="大きさが正しくありません"):
         backup.backup(settings, world.ctx.now() + timedelta(minutes=1))
     with world.ctx.db.write() as db:
         db.execute(update(StoredFile).values(storage_name=f"../../{first.name}/chat.sqlite3"))
