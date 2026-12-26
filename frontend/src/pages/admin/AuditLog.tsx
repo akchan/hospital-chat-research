@@ -26,6 +26,7 @@ const ACTIONS: Record<string, string> = {
   "file.previewed": "ファイルをプレビュー",
   "file.uploaded": "ファイルをアップロード",
   "file.virus_found": "ウイルスを検出",
+  "key.replaced": "暗号化の鍵を交換",
   "login.failed": "ログインに失敗",
   "login.ip_blocked": "接続元を制限",
   "login.locked": "ログインを制限",

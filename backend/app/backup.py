@@ -149,7 +149,7 @@ def restore(settings: Settings, name: str, now: datetime) -> list[str]:
         raise BackupError(f"バックアップが見つかりません: {name}")
     check_database(source / DB_NAME)
     _check_files(source / DB_NAME, source / "files")
-    _refuse_while_running(settings)
+    refuse_while_running(settings)
 
     settings.db_path.parent.mkdir(parents=True, exist_ok=True)
     settings.files_dir.mkdir(parents=True, exist_ok=True)
@@ -241,7 +241,7 @@ def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
     return result, last_ids
 
 
-def _refuse_while_running(settings: Settings) -> None:
+def refuse_while_running(settings: Settings) -> None:
     if not settings.db_path.exists():
         return
     try:
@@ -252,4 +252,4 @@ def _refuse_while_running(settings: Settings) -> None:
             db.rollback()
             db.execute("PRAGMA journal_mode=DELETE")
     except sqlite3.OperationalError as error:
-        raise BackupError("APIが動いています。停止してから復元してください") from error
+        raise BackupError("APIが動いています。停止してからやり直してください") from error

@@ -49,7 +49,7 @@ def build_context(
     migrate(db)
     with db.read() as session:
         has_secrets = bool(session.scalar(select(exists().where(User.totp_secret.is_not(None)))))
-    key = security.load_key(settings.key_dir / "totp.key", allow_create=not has_secrets)
+    key = security.load_key(settings.key_path, allow_create=not has_secrets)
     return Context(
         settings=settings,
         clock=clock or SystemClock(),

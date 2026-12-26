@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from conftest import MEMBER, FakeClock, FakeScanner, World
+from conftest import MEMBER, PASSWORD, FakeClock, FakeScanner, World
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 
@@ -160,6 +160,81 @@ def test_recover_admin(world: World, capsys: pytest.CaptureFixture[str]) -> None
     assert admin.get("/api/me").status_code == 401
     assert world.login(world.browser(), "admin", found.group(1)) == "change_password"
     assert "admin.recovered" in world.actions()
+
+
+def test_replaced_key_requires_new_enrollment(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    member = world.member(admin, MEMBER)
+    # 認証アプリを登録する前の人は、交換した後もそのまま登録に進める
+    world.register(admin, "n0002")
+    decision = {"user_ids": [world.pending_id("n0002")], "approve": True}
+    admin.post("/api/admin/applications/decide", json=decision)
+    old_key = settings.key_path.read_bytes()
+    with pytest.raises(backup.BackupError, match="停止"):
+        cli.replace_key(settings, world.ctx.now())
+    assert settings.key_path.read_bytes() == old_key
+    world.ctx.db.close()
+
+    # 鍵を戻せない場合と、前回の交換が途中で終わった場合にも実行できる
+    settings.key_path.unlink()
+    settings.key_path.with_name("totp.key.new").write_bytes(b"leftover")
+    assert cli.replace_key(settings, world.ctx.now()) == 2
+    assert [path.name for path in settings.key_dir.iterdir()] == ["totp.key"]
+    assert settings.key_path.stat().st_mode & 0o777 == 0o600
+    assert settings.key_path.read_bytes() != old_key
+
+    app = create_app(settings, clock=world.clock, scanner=FakeScanner(), background=False)
+    with TestClient(app):
+        after = World(app, world.clock, world.scanner, world.inspector)
+        assert "key.replaced" in after.actions()
+        with app.state.context.db.read() as db:
+            assert db.scalar(select(LoginSession).limit(1)) is None
+        # パスワードだけでは、認証アプリの登録に進めない
+        browser = after.browser()
+        assert after.login(browser, MEMBER) == "totp"
+        code = {"code": after.code(member.secret)}
+        assert browser.post("/api/auth/totp", json=code).status_code == 400
+        assert after.login(after.browser(), "n0002") == "enroll_totp"
+
+        capsys.readouterr()
+        cli.recover_admin(app.state.context, "admin")
+        found = re.search(r"仮パスワード: (\S+)", capsys.readouterr().out)
+        assert found is not None
+        browser = after.browser()
+        assert after.login(browser, "admin", found.group(1)) == "change_password"
+        passwords = {"current_password": found.group(1), "new_password": PASSWORD}
+        assert browser.post("/api/auth/password", json=passwords).json() == {"step": "enroll_totp"}
+        after.enroll(browser)
+        body = {"confirmation": "職員証を確認", **after.reauth(browser)}
+        response = browser.post(f"/api/admin/users/{member.user_id}/reset-totp", json=body)
+        assert response.status_code == 200, response.text
+        assert after.login(after.browser(), MEMBER) == "enroll_totp"
+
+
+def test_failed_key_replacement_keeps_the_old_key(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, admin = world.ctx.settings, world.admin()
+    old_key = settings.key_path.read_bytes()
+    world.ctx.db.close()
+
+    def fail(*_: object, **__: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cli.audit, "record", fail)
+    with pytest.raises(OSError, match="No space"):
+        cli.replace_key(settings, world.ctx.now())
+    monkeypatch.undo()
+    assert settings.key_path.read_bytes() == old_key
+    app = create_app(settings, clock=world.clock, scanner=FakeScanner(), background=False)
+    with TestClient(app):
+        after = World(app, world.clock, world.scanner, world.inspector)
+        browser, login_id = after.browser(), "admin"
+        assert after.login(browser, login_id) == "totp"
+        code = {"code": after.code(admin.secret)}
+        assert browser.post("/api/auth/totp", json=code).json() == {"step": "ready"}
 
 
 def test_recovered_admin_takes_over_channels(world: World) -> None:

@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import audit, backup, security, testdata
-from app.bootstrap import build_context
+from app.bootstrap import build_context, migrate
 from app.channels import ensure_owners
 from app.clock import SystemClock
 from app.config import Settings
 from app.context import Context
+from app.db import Database
 from app.deps import end_sessions
-from app.models import User
+from app.models import LoginSession, User
+from app.verification import user_context
 
 
 def recover_admin(ctx: Context, login_id: str) -> None:
@@ -46,6 +50,34 @@ def recover_admin(ctx: Context, login_id: str) -> None:
     print("24時間以内にログインし、パスワードの変更と二要素認証の登録をしてください")
 
 
+def replace_key(settings: Settings, now: datetime) -> int:
+    """二要素認証の暗号化の鍵を新しくし、登録済みの認証アプリを使えなくする。APIの停止中に実行する。
+
+    登録を消すと、パスワードを知る他人が先に認証アプリを登録できてしまう。
+    本人確認をしてから1人ずつ解除できるよう、誰も知らない秘密鍵に差し替えて、登録済みのままにする。
+    途中で失敗しても、もう一度実行すればよい。
+    """
+    if not settings.db_path.exists():
+        raise backup.BackupError(f"DBがありません: {settings.db_path}")
+    backup.refuse_while_running(settings)
+    incoming = settings.key_path.with_name("totp.key.new")
+    incoming.unlink(missing_ok=True)
+    box = security.SecretBox(security.create_key(incoming))
+    database = Database(settings.db_path)
+    try:
+        migrate(database)
+        with database.write() as db:
+            users = list(db.scalars(select(User).where(User.totp_secret.is_not(None))))
+            for user in users:
+                user.totp_secret = box.encrypt(security.new_totp_secret(), user_context(user.id))
+            db.execute(delete(LoginSession))
+            audit.record(db, now, "key.replaced", actor_id=None, ip=None, users=len(users))
+            os.replace(incoming, settings.key_path)
+    finally:
+        database.close()
+    return len(users)
+
+
 def seed(ctx: Context, count: int) -> None:
     created = testdata.create_users(ctx, count)
     if created is None:
@@ -74,6 +106,7 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     recover = commands.add_parser("recover-admin", help="管理者の仮パスワードを発行する")
     recover.add_argument("login_id")
+    commands.add_parser("replace-key", help="二要素認証の暗号化の鍵を交換する（API停止中のみ）")
     commands.add_parser("backup", help="バックアップを作る")
     commands.add_parser("list-backups", help="バックアップの一覧")
     restoring = commands.add_parser("restore", help="バックアップから戻す（API停止中のみ）")
@@ -94,6 +127,13 @@ def main(argv: list[str] | None = None) -> None:
         if differences:
             print("復元前との違いは次のとおりです。APIを起動する前に対応を決めてください")
             print("\n".join(f"  {line}" for line in differences))
+        return
+    if options.command == "replace-key":
+        try:
+            count = replace_key(settings, SystemClock().now())
+        except backup.BackupError as error:
+            sys.exit(str(error))
+        print(f"鍵を交換しました。{count}人の認証アプリは、登録し直すまで使えません")
         return
     if options.command == "list-backups":
         for path in backup.list_backups(settings):

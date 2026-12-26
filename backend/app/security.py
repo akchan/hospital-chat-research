@@ -120,8 +120,13 @@ def load_key(path: Path, *, allow_create: bool) -> bytes:
         raise RuntimeError(
             f"暗号化用の鍵がありません: {path}\n"
             "登録済みの二要素認証を復号できないため、起動を中止しました。"
-            "鍵をバックアップから戻してください。"
+            "保管しておいた鍵を戻してください。戻せない場合は、新しい鍵に交換してください"
+            "（運用手順書の5.4）。"
         )
+    return create_key(path)
+
+
+def create_key(path: Path) -> bytes:
     path.parent.mkdir(parents=True, exist_ok=True)
     key = AESGCM.generate_key(bit_length=256)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

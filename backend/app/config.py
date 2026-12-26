@@ -73,11 +73,13 @@ class Settings:
     db_path: Path = field(init=False)
     files_dir: Path = field(init=False)
     tmp_dir: Path = field(init=False)
+    key_path: Path = field(init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "db_path", self.data_dir / "db" / "chat.sqlite3")
         object.__setattr__(self, "files_dir", self.data_dir / "files" / "store")
         object.__setattr__(self, "tmp_dir", self.data_dir / "files" / "tmp")
+        object.__setattr__(self, "key_path", self.key_dir / "totp.key")
         if self.syslog_protocol not in {"tls", "tcp", "udp"}:
             raise ValueError("SYSLOG_PROTOCOL には tls、tcp、udp のいずれかを指定してください")
 
