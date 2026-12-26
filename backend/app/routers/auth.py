@@ -6,7 +6,7 @@ from typing import Any
 
 import segno
 from fastapi import APIRouter, HTTPException, Response
-from sqlalchemy import exists, select
+from sqlalchemy import delete, exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from app.deps import (
     clear_cookie,
     end_sessions,
     next_step,
+    own_session,
     rotate_session,
     set_cookie,
     start_session,
@@ -241,6 +242,7 @@ def verify_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession) 
         raise HTTPException(401, LOGIN_FAILED)
     token: str | None = None
     with ctx.db.write() as db:
+        session = own_session(db, auth)
         user = db.get_one(User, auth.user_id)
         step = None
         if user.totp_secret:
@@ -250,7 +252,7 @@ def verify_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession) 
             )
         if step is not None:
             user.totp_last_step = step
-            token = rotate_session(ctx, db, auth.session_id, totp_verified=True)
+            token = rotate_session(ctx, db, session, totp_verified=True)
             _login_succeeded(ctx, db, user, auth.ip)
             must_change = user.must_change_password
     if token is None:
@@ -266,7 +268,7 @@ def setup_totp(ctx: Ctx, auth: AnySession) -> dict[str, str]:
         raise HTTPException(403, "この操作はまだ利用できません")
     with ctx.db.write() as db:
         user = db.get_one(User, auth.user_id)
-        session = db.get_one(LoginSession, auth.session_id)
+        session = own_session(db, auth)
         if session.totp_pending:
             # 画面を開き直しても、認証アプリに登録済みのキーを使えるようにする
             secret = ctx.box.decrypt(session.totp_pending, f"pending:{session.id}")
@@ -284,7 +286,7 @@ def activate_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession
         raise HTTPException(403, "この操作はまだ利用できません")
     with ctx.db.write() as db:
         user = db.get_one(User, auth.user_id)
-        session = db.get_one(LoginSession, auth.session_id)
+        session = own_session(db, auth)
         if user.totp_secret or not session.totp_pending:
             raise HTTPException(409, "登録をやり直してください")
         secret = ctx.box.decrypt(session.totp_pending, f"pending:{session.id}")
@@ -297,7 +299,7 @@ def activate_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession
         others = LoginSession.user_id == user.id, LoginSession.id != session.id
         for other in db.scalars(select(LoginSession).where(*others)):
             db.delete(other)
-        token = rotate_session(ctx, db, session.id, totp_verified=True)
+        token = rotate_session(ctx, db, session, totp_verified=True)
         audit.record(
             db,
             ctx.now(),
@@ -337,10 +339,7 @@ def change_password(
         if not problem:
             if current.password_hash != user.password_hash:
                 raise HTTPException(409, "パスワードが変更されています。ログインし直してください")
-            session = db.get(LoginSession, auth.session_id)
-            if session is None:
-                raise HTTPException(401, "ログインしてください")
-            verified = session.totp_verified
+            verified = own_session(db, auth).totp_verified
             current.password_hash = new_hash
             current.must_change_password = False
             current.temp_password_expires_at = None
@@ -365,9 +364,7 @@ def change_password(
 @router.post("/auth/logout")
 def logout(response: Response, ctx: Ctx, auth: AnySession) -> dict[str, str]:
     with ctx.db.write() as db:
-        session = db.get(LoginSession, auth.session_id)
-        if session is not None:
-            db.delete(session)
+        db.execute(delete(LoginSession).where(LoginSession.token_hash == auth.token_hash))
         audit.record(db, ctx.now(), "logout", actor_id=auth.user_id, ip=auth.ip)
     ctx.hub.close(session_id=auth.session_id)
     clear_cookie(ctx, response)

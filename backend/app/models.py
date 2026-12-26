@@ -80,6 +80,8 @@ class User(Base):
 
 class LoginSession(Base):
     __tablename__ = "sessions"
+    # 終わったセッションの番号を、別の人のセッションに割り当てない
+    __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
 
     id: Mapped[int] = mapped_column(primary_key=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)

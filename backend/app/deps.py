@@ -8,7 +8,7 @@ from ipaddress import ip_address
 from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request, Response
-from sqlalchemy import bindparam, delete, select
+from sqlalchemy import bindparam, delete, select, update
 from sqlalchemy.orm import Session
 
 from app import security
@@ -43,6 +43,8 @@ ClientIp = Annotated[str, Depends(client_ip)]
 class Auth:
     user_id: int
     session_id: int
+    # 認証に使ったCookieのハッシュ
+    token_hash: str
     step: str
     is_admin: bool
     ip: str
@@ -100,10 +102,12 @@ def any_session(request: Request, ctx: Ctx, ip: ClientIp) -> Auth:
     # SSEの接続を維持しているだけでは期限を延ばさない
     if request.url.path != "/api/events" and ctx.now() - session.last_seen_at > TOUCH_INTERVAL:
         with ctx.db.write() as db:
-            stored = db.get(LoginSession, session.id)
-            if stored is not None:
-                stored.last_seen_at = ctx.now()
-    return Auth(user.id, session.id, step, user.is_admin, ip)
+            db.execute(
+                update(LoginSession)
+                .where(LoginSession.token_hash == session.token_hash)
+                .values(last_seen_at=ctx.now())
+            )
+    return Auth(user.id, session.id, session.token_hash, step, user.is_admin, ip)
 
 
 async def ready(auth: Annotated[Auth, Depends(any_session)]) -> Auth:
@@ -139,11 +143,19 @@ def start_session(
     return token, session
 
 
-def rotate_session(ctx: Context, db: Session, session_id: int, *, totp_verified: bool) -> str:
-    """権限が変わるときはIDを作り直し、以前のIDを使えなくする。"""
-    session = db.get(LoginSession, session_id)
-    if session is None:
+def own_session(db: Session, auth: Auth) -> LoginSession:
+    """認証に使ったセッションを取り出す。認証の後に失効していれば401にする。
+
+    番号だけで探すと、その間に別の人のセッションに置き換わっていても気付けない。
+    """
+    session = db.scalar(select(LoginSession).where(LoginSession.token_hash == auth.token_hash))
+    if session is None or session.user_id != auth.user_id:
         raise HTTPException(401, "ログインしてください")
+    return session
+
+
+def rotate_session(ctx: Context, db: Session, session: LoginSession, *, totp_verified: bool) -> str:
+    """権限が変わるときはIDを作り直し、以前のIDを使えなくする。"""
     user_id = session.user_id
     db.delete(session)
     db.flush()

@@ -94,6 +94,39 @@ def test_existing_channels_get_owner(tmp_path: Path) -> None:
     db.close()
 
 
+def test_sessions_survive_the_table_rebuild(tmp_path: Path) -> None:
+    db = Database(tmp_path / "chat.sqlite3")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with db.write_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0002")
+        connection.execute(
+            text(
+                "INSERT INTO users (id, login_id, display_name, department, password_hash, status,"
+                " is_admin, must_change_password, totp_last_step, failed_count, created_at)"
+                " VALUES (1, 'u1', 'n', 'd', 'h', 'approved', 0, 0, 0, 0, '2026-12-25')"
+            )
+        )
+        insert = text(
+            "INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, totp_verified,"
+            " totp_pending) VALUES (:hash, 1, '2026-12-25', '2026-12-25', 1, 'p')"
+        )
+        for name in ["a", "b"]:
+            connection.execute(insert, {"hash": name})
+        before = connection.execute(text("SELECT * FROM sessions")).all()
+        command.upgrade(config, "head")
+        assert connection.execute(text("SELECT * FROM sessions")).all() == before
+        connection.execute(text("DELETE FROM sessions"))
+        connection.execute(insert, {"hash": "c"})
+        assert connection.execute(text("SELECT id FROM sessions")).scalar() == 3
+        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        assert not connection.execute(text("PRAGMA foreign_key_check")).all()
+        command.downgrade(config, "0002")
+        assert connection.execute(text("SELECT token_hash FROM sessions")).scalar() == "c"
+    db.close()
+
+
 def test_hub_delivers_only_to_targets() -> None:
     async def scenario() -> None:
         hub = Hub()

@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pyotp
 import pytest
-from conftest import MEMBER, PASSWORD, Browser, World
+from conftest import ADMIN, MEMBER, PASSWORD, Browser, World
 from sqlalchemy import select
 
-from app import security
-from app.models import RegistrationToken, User
+from app import deps, security
+from app.models import LoginSession, RegistrationToken, User
 
 NEW_PASSWORD = security.new_temp_password()
 WRONG = "wrong"
@@ -357,3 +358,49 @@ def test_password_checks_are_limited(world: World, admin: Browser) -> None:
     body = {"current_password": PASSWORD, "new_password": PASSWORD}
     results = [member.post("/api/auth/password", json=body).status_code for _ in range(21)]
     assert results == [400] * 20 + [429]
+
+
+@pytest.mark.parametrize("enrolled", [True, False])
+def test_ended_session_never_becomes_someone_elses(
+    world: World, admin: Browser, monkeypatch: pytest.MonkeyPatch, enrolled: bool
+) -> None:
+    """認証と処理の間に、自分のログアウトと他人のログインが割り込んでも、他人にならない。"""
+    member = world.member(admin, MEMBER)
+    if not enrolled:
+        admin.post(f"/api/admin/users/{member.user_id}/reset-totp", json={"confirmation": "対面"})
+    attacker, victim = world.browser(), world.browser("10.0.0.99")
+    world.login(attacker, MEMBER)
+    same = world.browser()
+    same.headers["Cookie"] = f"session={attacker.cookies['session']}"
+    original = deps.find_session
+    interrupted = False
+
+    def interrupt(*args: Any) -> Any:
+        nonlocal interrupted
+        found = original(*args)
+        if not interrupted:
+            interrupted = True
+            assert same.post("/api/auth/logout").status_code == 200
+            assert world.login(victim, ADMIN) == "totp"
+        return found
+
+    code = {"json": {"code": world.code(member.secret)}} if enrolled else {}
+    monkeypatch.setattr(deps, "find_session", interrupt)
+    response = attacker.post("/api/auth/totp" if enrolled else "/api/auth/totp/setup", **code)
+    assert interrupted
+    assert response.status_code == 401
+    assert "set-cookie" not in response.headers
+    assert victim.get("/api/me").json()["step"] == "totp"
+
+
+def test_session_numbers_are_not_reused(world: World, admin: Browser) -> None:
+    def latest() -> int:
+        with world.ctx.db.read() as db:
+            return int(db.scalars(select(LoginSession.id).order_by(LoginSession.id.desc())).first())
+
+    browser = world.browser()
+    world.login(browser, ADMIN)
+    first = latest()
+    browser.post("/api/auth/logout")
+    world.login(browser, ADMIN)
+    assert latest() == first + 1
