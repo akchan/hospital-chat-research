@@ -24,7 +24,7 @@ services:
   nginx:
     <<: *hardening
     build: { context: ., dockerfile: nginx/Dockerfile }
-    mem_limit: 512m
+    mem_limit: 768m
     ports: ["${HTTP_PORT:-8080}:8080"]
     networks: [edge, web]
     depends_on:
