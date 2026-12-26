@@ -29,7 +29,7 @@ services:
     networks: [web]
     depends_on:
       api: { condition: service_healthy }
-    tmpfs: ["/tmp:uid=101,gid=101,mode=0700"]
+    tmpfs: ["/tmp:uid=101,gid=101,mode=0700,size=128m"]
     volumes: ["files:/files:ro"]
 
   api:

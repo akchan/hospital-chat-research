@@ -17,9 +17,15 @@ const client = new QueryClient({
   }),
   defaultOptions: {
     queries: {
-      // 権限がない、見つからないなどの応答は、繰り返しても変わらない
+      // 権限がない、見つからないなどの応答は、繰り返しても変わらない。429（回数の制限）だけは待てば通る
       retry: (count, error) =>
-        count < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
+        count < 2 &&
+        !(
+          error instanceof ApiError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.status !== 429
+        ),
       staleTime: 10_000,
     },
   },

@@ -246,3 +246,18 @@ services:
 ### 7.2 インターネットに接続できない場合
 
 `clamav/freshclam.conf` の `DatabaseMirror` を、院内のミラーに変更し、`docker compose restart clamav-updater` を実行します。ミラーがなければ、同梱された定義のまま検査が続くため、新しいウイルスを検出できません。
+
+### 7.3 大量のアクセスへの対策
+
+nginxは、接続元のIPアドレスごとに、リクエストの頻度（毎秒100件）と、同時に処理する数（200件）を制限します。画面を開いている間は、更新通知のために1タブで1件を使います。NATの内側などで多くの人が同じIPアドレスになる場合は、`nginx/nginx.conf` の `rate`、`burst`、`limit_conn` の値を人数に合わせて引き上げます。
+
+リクエストを送り終えていない接続は、nginxでは数えられません。Linuxのサーバでは、ファイアウォールでも接続元ごとの接続数を制限します。Dockerが公開するポートへの通信は `INPUT` チェーンを通らないため、`DOCKER-USER` チェーンに規則を入れます。
+
+```sh
+sudo iptables -I DOCKER-USER -p tcp --syn -m conntrack --ctorigdstport 8080 --ctdir ORIGINAL \
+    -m connlimit --connlimit-above 200 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+```
+
+- 8080は、`HTTP_PORT` で公開しているポートに合わせます。
+- サーバを再起動すると規則はなくなります。OSの起動時に、Dockerの後で実行されるように登録します。
+- 前段にプロキシを置く場合は、プロキシの側で制限します。すべての接続がプロキシのIPアドレスから来るため、この規則を入れると全員が制限を受けます。

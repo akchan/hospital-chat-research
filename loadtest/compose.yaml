@@ -4,6 +4,7 @@ name: hospital-chat-load
 services:
   nginx:
     ports: !reset []
+    volumes: ["./loadtest/nginx.conf:/etc/nginx/server.d/loadtest.conf:ro"]
   api:
     environment: { TEST_USERS: "0" }
   loadtest:

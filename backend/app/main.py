@@ -33,7 +33,8 @@ from app.workers import limit_short_threads
 logger = logging.getLogger("app")
 access = logging.getLogger("access")
 
-MAX_JSON_BYTES = 256 * 1024
+# nginxのclient_max_body_sizeと合わせる
+MAX_JSON_BYTES = 32 * 1024
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FIELD_NAMES = dict(
     [

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import random
 import sys
 import time
 from collections import defaultdict
+from ipaddress import IPv4Address
 
 import httpx2 as httpx
 from sqlalchemy import select
@@ -30,6 +32,7 @@ LIMIT_MS = 500
 # 画面が続けて届いた通知をまとめる間隔。frontend/src/lib/session.ts と合わせる
 COALESCE = (0.2, 0.8)
 
+numbers = itertools.count(1)
 timings: dict[str, list[float]] = defaultdict(list)
 errors: dict[str, int] = defaultdict(int)
 delivered: list[float] = []
@@ -63,7 +66,9 @@ class Person:
         self.channel = channel
         # チャンネルを開かず、一覧だけを表示している人
         self.listing = listing
-        self.headers = {"Cookie": f"{COOKIE}={token}", "Origin": BASE}
+        # 接続元ごとの制限がまとめてかからないよう、1人ずつ別のIPアドレスを名乗る
+        address = str(IPv4Address("10.0.0.0") + next(numbers))
+        self.headers = {"Cookie": f"{COOKIE}={token}", "Origin": BASE, "X-Forwarded-For": address}
         self.dirty: set[str] = set()
         self.wake = asyncio.Event()
         self.read = 0
