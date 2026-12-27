@@ -1111,6 +1111,14 @@ def test_ole2_signature_does_not_hide_zip_in_zip(
     assert inspect(path, "a.zip") == Inspection(warning="unscannable")
 
 
+@pytest.mark.parametrize("name", ["a.epub", "a.xyz", "a"])
+def test_ole2_signature_does_not_hide_zip_under_other_names(tmp_path: Path, name: str) -> None:
+    """旧形式の名前でなければ、OLE2の署名を足すだけでは検査を省かない。"""
+    path = tmp_path / "file"
+    path.write_bytes(legacy_office(built(Member())))
+    assert inspect(path, name) == Inspection(warning="unscannable")
+
+
 def test_local_extra_name_does_not_hide_zip_behind_ole2(tmp_path: Path) -> None:
     """bsdtarが a.docx として保存する場合は、旧形式の名前として扱わない。"""
     local = struct.pack("<2HBL", 0x7075, 11, 1, zlib.crc32(b"a.doc")) + b"a.docx"

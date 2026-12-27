@@ -99,10 +99,10 @@ ZIP64_LOCATOR = b"PK\x06\x07"
 ZIP64_LOCATOR_SIZE = 20
 # 旧形式のOffice文書など（OLE2）の署名。テーマなどをZIPとして中に持つ
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-# ZIPの中にあるとき、並びを調べないOLE2のファイル。.binは文書に埋め込んだオブジェクト
+# 中のZIPの並びを調べないOLE2のファイル。.binは文書に埋め込んだオブジェクト、.jtdと.jttは一太郎
 OLE2_SUFFIXES = {
-    ".bin", ".doc", ".dot", ".mpp", ".msg", ".pot", ".pps", ".ppt", ".pub", ".vsd", ".xla",
-    ".xls", ".xlt",
+    ".bin", ".doc", ".dot", ".jtd", ".jtt", ".mpp", ".msg", ".pot", ".pps", ".ppt", ".pub",
+    ".vsd", ".xla", ".xls", ".xlt",
 }  # fmt: skip
 
 
@@ -179,7 +179,7 @@ def inspect(path: Path, name: str) -> Inspection:
         return Inspection(warning="macro")
     # ZIPは先頭に別のデータがあっても開けるため、末尾の目録も見て判定する
     if head.startswith(b"PK") or suffix in ZIP_SUFFIXES or zipfile.is_zipfile(path):
-        inside_ole2 = head.startswith(OLE2_MAGIC) and suffix not in ZIP_SUFFIXES
+        inside_ole2 = head.startswith(OLE2_MAGIC) and suffix in OLE2_SUFFIXES
         return Inspection(warning=_zip_warning(path, suffix, inside_ole2))
     return Inspection(preview_type=_image_type(path) or _audio_type(path, head))
 
