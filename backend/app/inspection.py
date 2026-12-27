@@ -267,19 +267,23 @@ def _unpacked_size(
         if len(data) > limit or len(data) != entry.file_size or zlib.crc32(data) != entry.CRC:
             return None
         unpacked += len(data)
-        if data.startswith(b"PK\x03\x04") or (
-            not data.startswith(OLE2_MAGIC) and zipfile.is_zipfile(io.BytesIO(data))
-        ):
-            if depth >= MAX_NESTING:
-                return None
+        if data.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(data)):
             inner = io.BytesIO(data)
             found, position = _directory(inner)
-            if _skipped_by_scanner(inner, found):
-                return None
-            total = _unpacked_size(inner, found, position, depth + 1, unpacked)
-            if total is None:
-                return None
-            unpacked = total
+            # 旧形式のOffice文書は中にZIPを持つ。名前がZIPの形式でなければ、最上位のファイルと同じく
+            # 並びは調べず、暗号化だけを調べる
+            if data.startswith(OLE2_MAGIC) and not any(
+                _suffix(name) in ZIP_SUFFIXES for name in (entry.filename, entry.orig_filename)
+            ):
+                if any(item.flag_bits & 0x1 for item in found):
+                    return None
+            else:
+                if depth >= MAX_NESTING or _skipped_by_scanner(inner, found):
+                    return None
+                total = _unpacked_size(inner, found, position, depth + 1, unpacked)
+                if total is None:
+                    return None
+                unpacked = total
         starts = {end}
         if flags & 0x8:
             starts = _after_descriptor(file.read(24), end, entry, data)

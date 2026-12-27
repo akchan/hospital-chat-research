@@ -1068,6 +1068,24 @@ def test_zip_inside_ole2_is_still_checked_by_name(
 
 
 @pytest.mark.parametrize(
+    ("member", "content"),
+    [
+        (b"a.docx", built(Member())),
+        (b"a.docx", built(Member(flags=0x1))),
+        (b"a.bin", built(Member(flags=0x1))),
+    ],
+    ids=["zip-suffix", "zip-suffix-encrypted", "other-suffix-encrypted"],
+)
+def test_ole2_signature_does_not_hide_zip_in_zip(
+    tmp_path: Path, member: bytes, content: bytes
+) -> None:
+    """外側のZIPの中でも、OLE2の署名を足すだけでは検査を省かない。"""
+    path = tmp_path / "file"
+    path.write_bytes(built(Member(member, legacy_office(content))))
+    assert inspect(path, "a.zip") == Inspection(warning="unscannable")
+
+
+@pytest.mark.parametrize(
     "content",
     [
         pytest.param(zipped(), id="deflate"),
