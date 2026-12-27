@@ -1073,8 +1073,10 @@ def test_zip_inside_ole2_is_still_checked_by_name(
         (b"a.docx", built(Member())),
         (b"a.docx", built(Member(flags=0x1))),
         (b"a.bin", built(Member(flags=0x1))),
+        (b"a.epub", built(Member())),
+        (b"a", built(Member())),
     ],
-    ids=["zip-suffix", "zip-suffix-encrypted", "other-suffix-encrypted"],
+    ids=["zip-suffix", "zip-suffix-encrypted", "old-suffix-encrypted", "epub", "no-suffix"],
 )
 def test_ole2_signature_does_not_hide_zip_in_zip(
     tmp_path: Path, member: bytes, content: bytes
@@ -1082,6 +1084,15 @@ def test_ole2_signature_does_not_hide_zip_in_zip(
     """外側のZIPの中でも、OLE2の署名を足すだけでは検査を省かない。"""
     path = tmp_path / "file"
     path.write_bytes(built(Member(member, legacy_office(content))))
+    assert inspect(path, "a.zip") == Inspection(warning="unscannable")
+
+
+def test_local_extra_name_does_not_hide_zip_behind_ole2(tmp_path: Path) -> None:
+    """bsdtarが a.docx として保存する場合は、旧形式の名前として扱わない。"""
+    local = struct.pack("<2HBL", 0x7075, 11, 1, zlib.crc32(b"a.doc")) + b"a.docx"
+    member = Member(b"a.doc", legacy_office(built(Member())), local_extra=local)
+    path = tmp_path / "file"
+    path.write_bytes(built(member))
     assert inspect(path, "a.zip") == Inspection(warning="unscannable")
 
 

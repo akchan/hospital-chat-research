@@ -99,6 +99,11 @@ ZIP64_LOCATOR = b"PK\x06\x07"
 ZIP64_LOCATOR_SIZE = 20
 # 旧形式のOffice文書など（OLE2）の署名。テーマなどをZIPとして中に持つ
 OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+# ZIPの中にあるとき、並びを調べないOLE2のファイル。.binは文書に埋め込んだオブジェクト
+OLE2_SUFFIXES = {
+    ".bin", ".doc", ".dot", ".mpp", ".msg", ".pot", ".pps", ".ppt", ".pub", ".vsd", ".xla",
+    ".xls", ".xlt",
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -248,6 +253,8 @@ def _unpacked_size(
     for entry in sorted(entries, key=lambda item: item.header_offset):
         if entry.header_offset not in starts:
             return None
+        # 展開ソフトが保存に使う可能性のある名前
+        names = (entry.filename, entry.orig_filename, *_local_names(file, [entry]))
         file.seek(entry.header_offset)
         _, flags, *_, name_length, extra_length = LOCAL_HEADER.unpack(file.read(LOCAL_HEADER.size))
         # 展開ソフトによっては、ローカルヘッダの名前で保存する
@@ -270,11 +277,9 @@ def _unpacked_size(
         if data.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(data)):
             inner = io.BytesIO(data)
             found, position = _directory(inner)
-            # 旧形式のOffice文書は中にZIPを持つ。名前がZIPの形式でなければ、最上位のファイルと同じく
-            # 並びは調べず、暗号化だけを調べる
-            if data.startswith(OLE2_MAGIC) and not any(
-                _suffix(name) in ZIP_SUFFIXES for name in (entry.filename, entry.orig_filename)
-            ):
+            # 旧形式のOffice文書は中にZIPを持つ。どの名前も旧形式のものならば、並びは調べず、
+            # 暗号化だけを調べる
+            if data.startswith(OLE2_MAGIC) and all(_suffix(n) in OLE2_SUFFIXES for n in names):
                 if any(item.flag_bits & 0x1 for item in found):
                     return None
             else:
