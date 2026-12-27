@@ -24,6 +24,7 @@ const ACTIONS: Record<string, string> = {
   "file.discarded": "未投稿のファイルを取り消し",
   "file.downloaded": "ファイルをダウンロード",
   "file.previewed": "ファイルをプレビュー",
+  "file.removed_over_quota": "容量超過でファイルを削除",
   "file.uploaded": "ファイルをアップロード",
   "file.virus_found": "ウイルスを検出",
   "key.replaced": "暗号化の鍵を交換",

@@ -10,7 +10,6 @@ from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -20,6 +19,7 @@ from app.deps import Auth, Ctx, Ready
 from app.inspection import Inspection
 from app.inspector import InspectorUnavailableError
 from app.models import StoredFile
+from app.quota import make_room
 from app.scanner import ScannerUnavailableError
 from app.schemas import FileId, Id
 from app.storage import remove_stored, stored_path
@@ -56,13 +56,6 @@ async def upload(channel_id: Id, request: Request, ctx: Ctx, auth: Ready) -> dic
     def check() -> None:
         with ctx.db.read() as db:
             membership(db, channel_id, auth.user_id)
-            unposted = db.scalar(
-                select(func.sum(StoredFile.size)).where(
-                    StoredFile.uploader_id == auth.user_id, StoredFile.message_id.is_(None)
-                )
-            )
-        if (unposted or 0) + size > settings.unposted_bytes_per_user:
-            raise HTTPException(429, "投稿していない添付ファイルが多すぎます。先に投稿してください")
 
     await run_in_threadpool(check)
     storage_name = secrets.token_hex(32)
@@ -132,6 +125,8 @@ def _accept(
     try:
         with ctx.db.write() as db:
             membership(db, channel_id, auth.user_id)
+            # 検査で拒否した場合に何も削除しないよう、登録するときに空ける
+            removed = make_room(ctx, db, auth, adding=size)
             file = StoredFile(
                 id=secrets.token_hex(16),
                 storage_name=storage_name,
@@ -158,6 +153,8 @@ def _accept(
     except BaseException:
         remove_stored(ctx.settings, storage_name)
         raise
+    for old in removed:
+        remove_stored(ctx.settings, old.storage_name)
     return file_dict(file)
 
 

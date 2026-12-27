@@ -32,9 +32,27 @@ export function FileList({ files }: { files: Attachment[] }) {
   const [enlarged, setEnlarged] = useState<Attachment | null>(null);
   const [warned, setWarned] = useState<Attachment | null>(null);
   if (files.length === 0) return null;
+  const removed = files.filter((file) => file.removed);
+  const kept = files.filter((file) => !file.removed);
   return (
     <ul aria-label="添付ファイル" className="grid max-w-md grid-cols-[minmax(0,1fr)] gap-1.5">
-      {files.map((file) => (
+      {removed.map((file) => (
+        <li
+          key={file.id}
+          className="flex min-w-0 items-center gap-2 rounded-2xl border border-dashed bg-surface p-2.5 text-sm text-muted-foreground"
+        >
+          <FileText className="size-4 shrink-0" aria-hidden />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate" title={file.name}>
+              {file.name}
+            </span>
+            <span className="block text-xs">
+              {formatSize(file.size)}・保存容量の上限を超えたため削除されました
+            </span>
+          </span>
+        </li>
+      ))}
+      {kept.map((file) => (
         <li key={file.id} className="min-w-0 rounded-2xl border bg-surface p-2.5 shadow-xs">
           {file.preview === "image" && (
             <button

@@ -9,13 +9,21 @@ from itertools import accumulate
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session
 
 from app import audit
 from app.context import Context
 from app.deps import Auth
-from app.models import Channel, Membership, Message, Reaction, StoredFile, User
+from app.models import (
+    Channel,
+    Membership,
+    Message,
+    Reaction,
+    RemovedFile,
+    StoredFile,
+    User,
+)
 
 MAX_MEMBERS = 500
 READ_COUNT_MESSAGES = 50
@@ -228,6 +236,11 @@ def serialize(db: Session, messages: Sequence[Message], me: Membership) -> list[
     users = {u.id: person(u) for u in db.scalars(select(User).where(User.id.in_(user_ids)))}
 
     files: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    # 古い順に削除するので、削除したものを先に、記録した順で並べると元の順になる
+    for removed in db.scalars(
+        select(RemovedFile).where(RemovedFile.message_id.in_(ids)).order_by(literal_column("rowid"))
+    ):
+        files[removed.message_id].append(file_dict(removed))
     for file in db.scalars(
         select(StoredFile).where(StoredFile.message_id.in_(ids)).order_by(StoredFile.created_at)
     ):
@@ -301,11 +314,14 @@ def _read_counts(
     return counts
 
 
-def file_dict(file: StoredFile) -> dict[str, Any]:
+def file_dict(file: StoredFile | RemovedFile) -> dict[str, Any]:
+    kept = file if isinstance(file, StoredFile) else None
+    preview = kept.preview_type if kept else None
     return {
         "id": file.id,
         "name": file.name,
         "size": file.size,
-        "preview": file.preview_type.split("/")[0] if file.preview_type else None,
-        "warning": file.warning,
+        "preview": preview.split("/")[0] if preview else None,
+        "warning": kept.warning if kept else None,
+        "removed": kept is None,
     }

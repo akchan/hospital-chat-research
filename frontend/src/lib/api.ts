@@ -97,6 +97,8 @@ export interface Attachment {
   size: number;
   preview: "image" | "audio" | null;
   warning: "executable" | "macro" | "unscannable" | null;
+  /** 保存容量の上限を超えて削除され、名前と大きさだけが残っている */
+  removed: boolean;
 }
 
 export type ReactionKind = "like" | "heart" | "eyes" | "pray" | "tada";

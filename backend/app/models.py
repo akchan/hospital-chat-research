@@ -182,6 +182,7 @@ class Reaction(Base):
 
 class StoredFile(Base):
     __tablename__ = "files"
+    __table_args__ = (Index("ix_files_uploader", "uploader_id", "message_id"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     storage_name: Mapped[str] = mapped_column(String(64), unique=True)
@@ -195,6 +196,19 @@ class StoredFile(Base):
     # executable / macro / unscannable
     warning: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime]
+
+
+class RemovedFile(Base):
+    """保存容量の上限を超えて削除した添付ファイル。画面に表示する名前と大きさだけを残す。"""
+
+    __tablename__ = "removed_files"
+
+    # 元のファイルのID
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    message_id: Mapped[int] = mapped_column(ForeignKey("messages.id"), index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    size: Mapped[int]
+    removed_at: Mapped[datetime]
 
 
 class ChannelView(Base):

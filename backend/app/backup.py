@@ -140,12 +140,34 @@ def _copy(settings: Settings, working: Path, now: datetime) -> None:
             # DBを写したあとに投稿が削除された場合。バックアップ側からも登録を消す
             missing += 1
             with closing(sqlite3.connect(copy)) as target, target:
+                _keep_removed_record(settings.db_path, target, name)
                 target.execute("DELETE FROM files WHERE storage_name = ?", (name,))
     check_database(copy)
     count = _check_files(copy, working / "files")
     (working / "manifest.json").write_text(
         json.dumps({"created_at": now.isoformat(), "files": count, "deleted_meanwhile": missing})
     )
+
+
+def _keep_removed_record(db_path: Path, copy: sqlite3.Connection, storage_name: str) -> None:
+    """容量超過で削除された場合は、削除したことを表示するための行をバックアップにも入れる。"""
+    # 更新前の形式のDBには、removed_filesがない
+    if not copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'removed_files'").fetchone():
+        return
+    file_id = copy.execute(
+        "SELECT id FROM files WHERE storage_name = ?", (storage_name,)
+    ).fetchone()
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as source:
+        row = source.execute(
+            "SELECT id, message_id, name, size, removed_at FROM removed_files WHERE id = ?", file_id
+        ).fetchone()
+    # DBを写したあとの投稿は、バックアップにメッセージがないため入れない
+    if row and copy.execute("SELECT 1 FROM messages WHERE id = ?", (row[1],)).fetchone():
+        copy.execute(
+            "INSERT INTO removed_files (id, message_id, name, size, removed_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            row,
+        )
 
 
 def _copy_file(directory: Path, name: str, size: int, target: Path) -> None:

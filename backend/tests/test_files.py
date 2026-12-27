@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -20,12 +21,13 @@ import pytest
 from conftest import Browser, World
 from fastapi import HTTPException
 from PIL import Image
+from sqlalchemy import select
 
-from app import maintenance, storage
+from app import backup, maintenance, storage
 from app.config import Settings
 from app.inspection import MAX_REPLY, WALL_SECONDS, Inspection, inspect_safely
 from app.inspector import InspectorUnavailableError, SocketInspector
-from app.models import StoredFile
+from app.models import AuditLog, RemovedFile, StoredFile
 from app.routers.files import clean_filename
 from app.scanner import ClamdScanner, ScannerUnavailableError, parse_reply
 from app.throttle import RateCounter
@@ -241,13 +243,225 @@ def test_upload_gate_limits_space_and_count(settings: Settings) -> None:
         pass
 
 
-def test_unposted_files_are_limited(world: World, pair: tuple[Browser, Browser, int]) -> None:
+def limit_storage(world: World, size: int) -> None:
+    world.ctx.settings = replace(world.ctx.settings, storage_bytes_per_user=size)
+
+
+def attach(world: World, browser: Browser, channel: int, size: int, name: str = "a.bin") -> str:
+    # 古い順を区別できるように、時計を進める
+    world.clock.advance(seconds=1)
+    response = world.upload(browser, channel, b"x" * size, name)
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+def post_file(world: World, browser: Browser, channel: int, size: int, name: str = "a.bin") -> str:
+    file = attach(world, browser, channel, size, name)
+    assert world.post(browser, channel, "", [file]).status_code == 201
+    return file
+
+
+def attachments(browser: Browser, channel: int) -> list[dict[str, Any]]:
+    """チャンネルの添付ファイル。投稿の古い順。"""
+    found = browser.get(f"/api/channels/{channel}/messages").json()["messages"]
+    return [file for message in reversed(found) for file in message["files"]]
+
+
+def removals(world: World) -> list[tuple[str, dict[str, Any], int | None, bool]]:
+    with world.ctx.db.read() as db:
+        query = select(AuditLog).where(AuditLog.action == "file.removed_over_quota")
+        return [
+            (str(e.target), e.detail, e.actor_id, e.attention)
+            for e in db.scalars(query.order_by(AuditLog.id))
+        ]
+
+
+def test_oldest_posted_files_are_removed(
+    world: World,
+    admin: Browser,
+    pair: tuple[Browser, Browser, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice, bob, channel = pair
+    other = world.channel(alice, admin)
+    limit_storage(world, 100)
+    theirs = post_file(world, bob, channel, 90)
+    oldest = post_file(world, alice, other, 40, "old.txt")
+    second = post_file(world, alice, channel, 40)
+    assert removals(world) == []
+
+    sent: list[tuple[list[int], dict[str, Any]]] = []
+    monkeypatch.setattr(world.ctx.hub, "publish", lambda ids, item: sent.append((list(ids), item)))
+    third = post_file(world, alice, channel, 20)
+    assert removals(world) == []
+    last = post_file(world, alice, channel, 40)
+
+    assert removals(world) == [
+        (f"file:{oldest}", {"channel": other, "posted": True}, alice.user_id, False),
+    ]
+    assert attachments(alice, other) == [
+        {
+            "id": oldest,
+            "name": "old.txt",
+            "size": 40,
+            "preview": None,
+            "warning": None,
+            "removed": True,
+        }
+    ]
+    assert alice.get(f"/api/files/{oldest}").status_code == 404
+    assert [(f["id"], f["removed"]) for f in attachments(alice, channel)] == [
+        (theirs, False),
+        (second, False),
+        (third, False),
+        (last, False),
+    ]
+    assert len(list(world.ctx.settings.files_dir.iterdir())) == 4
+    # 削除があった別のチャンネルにも知らせる
+    assert sorted((item["type"], item["channel_id"]) for _, item in sent) == [
+        ("channel", other),
+        ("posted", channel),
+        ("posted", channel),
+    ]
+
+    sent.clear()
+    post_file(world, alice, channel, 40)
+    # 投稿先の古い添付を削除した場合は、通知を1回にして全体を取り直させる
+    assert [(item["type"], item["channel_id"]) for _, item in sent] == [("channel", channel)]
+    removed = {f["id"] for f in attachments(alice, channel) if f["removed"]}
+    assert removed == {second}
+
+
+def test_removal_follows_post_order_not_upload_order(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
     alice, _, channel = pair
-    world.ctx.settings = replace(world.ctx.settings, unposted_bytes_per_user=100)
-    first = world.upload(alice, channel, b"x" * 60).json()["id"]
-    assert world.upload(alice, channel, b"x" * 60).status_code == 429
-    world.post(alice, channel, "", [first])
-    assert world.upload(alice, channel, b"x" * 60).status_code == 201
+    limit_storage(world, 100)
+    early = attach(world, alice, channel, 40)
+    posted_first = post_file(world, alice, channel, 40)
+    assert world.post(alice, channel, "", [early]).status_code == 201
+    post_file(world, alice, channel, 40)
+    assert [target for target, *_ in removals(world)] == [f"file:{posted_first}"]
+
+
+def test_attachments_of_the_new_post_are_kept(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
+    alice, _, channel = pair
+    older, newer = attach(world, alice, channel, 30), attach(world, alice, channel, 30)
+    assert world.post(alice, channel, "", [newer, older]).status_code == 201
+    pending = [attach(world, alice, channel, 20), attach(world, alice, channel, 20)]
+    # 今回の投稿の添付だけで上限を超えていても、削除しない
+    limit_storage(world, 30)
+    assert world.post(alice, channel, "", pending).status_code == 201
+    assert [(f["id"], f["removed"]) for f in attachments(alice, channel)] == [
+        (older, True),
+        (newer, True),
+        (pending[0], False),
+        (pending[1], False),
+    ]
+
+
+def test_oldest_unposted_files_are_removed(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
+    alice, bob, channel = pair
+    limit_storage(world, 100)
+    posted = post_file(world, alice, channel, 90)
+    theirs = attach(world, bob, channel, 90)
+    first, second = attach(world, alice, channel, 40), attach(world, alice, channel, 40)
+    third = attach(world, alice, channel, 40)
+    with world.ctx.db.read() as db:
+        assert db.get(StoredFile, first) is None
+        assert all(db.get(StoredFile, i) for i in [posted, theirs, second, third])
+        assert db.scalar(select(RemovedFile)) is None
+    assert len(list(world.ctx.settings.files_dir.iterdir())) == 4
+    assert removals(world) == [
+        (f"file:{first}", {"channel": channel, "posted": False}, alice.user_id, False)
+    ]
+
+
+def test_cancelled_upload_keeps_posted_files(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
+    alice, _, channel = pair
+    limit_storage(world, 100)
+    posted = post_file(world, alice, channel, 60)
+    pending = attach(world, alice, channel, 60)
+    assert alice.delete(f"/api/files/{pending}").status_code == 200
+    assert world.post(alice, channel, "添付なし").status_code == 201
+    assert alice.get(f"/api/files/{posted}").status_code == 200
+    assert removals(world) == []
+
+
+def test_refused_upload_removes_nothing(world: World, pair: tuple[Browser, Browser, int]) -> None:
+    alice, _, channel = pair
+    limit_storage(world, 100)
+    pending = attach(world, alice, channel, 60)
+    world.scanner.verdicts[b"virus"] = "infected"
+    assert world.upload(alice, channel, b"virus" * 12).status_code == 422
+    world.inspector.available = False
+    assert world.upload(alice, channel, b"x" * 60).status_code == 503
+    world.scanner.available = False
+    assert world.upload(alice, channel, b"x" * 60).status_code == 503
+    with world.ctx.db.read() as db:
+        assert db.get(StoredFile, pending) is not None
+    assert removals(world) == []
+
+
+def test_resent_post_removes_nothing(world: World, pair: tuple[Browser, Browser, int]) -> None:
+    alice, _, channel = pair
+    limit_storage(world, 100)
+    post_file(world, alice, channel, 40)
+    file = attach(world, alice, channel, 40)
+    body = {"body": "", "file_ids": [file], "client_id": "resent-0001"}
+    first = alice.post(f"/api/channels/{channel}/messages", json=body)
+    limit_storage(world, 10)
+    again = alice.post(f"/api/channels/{channel}/messages", json=body)
+    assert again.json() == first.json()
+    assert removals(world) == []
+    assert len(list(world.ctx.settings.files_dir.iterdir())) == 2
+
+
+def test_deleted_message_forgets_removed_files(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
+    alice, _, channel = pair
+    limit_storage(world, 100)
+    post_file(world, alice, channel, 60, "secret.txt")
+    post_file(world, alice, channel, 60)
+    found = alice.get(f"/api/channels/{channel}/messages").json()["messages"]
+    message = next(m for m in found if any(f["removed"] for f in m["files"]))
+
+    # 削除した後もバックアップできる
+    assert backup.backup(world.ctx.settings, world.ctx.now()).is_dir()
+    assert alice.delete(f"/api/messages/{message['id']}").status_code == 200
+    with world.ctx.db.read() as db:
+        assert db.scalar(select(RemovedFile)) is None
+    assert [f["removed"] for f in attachments(alice, channel)] == [False]
+
+
+def test_backup_keeps_record_of_file_removed_while_copying(
+    world: World, pair: tuple[Browser, Browser, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice, _, channel = pair
+    limit_storage(world, 100)
+    oldest = post_file(world, alice, channel, 60, "old.txt")
+    pending = attach(world, alice, channel, 60)
+    copy_file = backup._copy_file
+
+    def post_while_copying(directory: Path, name: str, size: int, target: Path) -> None:
+        monkeypatch.setattr(backup, "_copy_file", copy_file)
+        assert world.post(alice, channel, "", [pending]).status_code == 201
+        copy_file(directory, name, size, target)
+
+    monkeypatch.setattr(backup, "_copy_file", post_while_copying)
+    copy = backup.backup(world.ctx.settings, world.ctx.now()) / backup.DB_NAME
+    with contextlib.closing(sqlite3.connect(copy)) as db:
+        rows = db.execute("SELECT id, name, size FROM removed_files").fetchall()
+        # pendingは、DBを写した時点では未投稿
+        assert db.execute("SELECT id FROM files").fetchall() == [(pending,)]
+    assert rows == [(oldest, "old.txt", 60)]
 
 
 def audio_with_compressed_tag(size: int) -> bytes:

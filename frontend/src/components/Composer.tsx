@@ -7,6 +7,8 @@ import { cn, formatSize, randomId } from "@/lib/utils";
 
 const MAX_FILES = 5;
 const MAX_BYTES = 50 * 1024 * 1024;
+// これを超えてアップロードすると、サーバは未投稿の古いファイルから削除する
+const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 export function Composer({ channelId }: { channelId: number }) {
   const client = useQueryClient();
@@ -40,6 +42,14 @@ export function Composer({ channelId }: { channelId: number }) {
     setError(null);
     if (files.length + picked.length > MAX_FILES) {
       setError(`添付できるのは${MAX_FILES}件までです`);
+      return;
+    }
+    const total = [...files, ...picked.filter((file) => file.size <= MAX_BYTES)].reduce(
+      (sum, file) => sum + file.size,
+      0,
+    );
+    if (total > MAX_TOTAL_BYTES) {
+      setError("添付できるのは合計100MBまでです");
       return;
     }
     for (const file of picked) {

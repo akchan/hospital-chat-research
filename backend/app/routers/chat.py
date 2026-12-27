@@ -33,7 +33,16 @@ from app.channels import (
 from app.context import Context
 from app.deps import COOKIE, Auth, Ctx, Ready, find_session
 from app.hub import RECONNECT
-from app.models import Channel, Membership, Message, Reaction, StoredFile, User
+from app.models import (
+    Channel,
+    Membership,
+    Message,
+    Reaction,
+    RemovedFile,
+    StoredFile,
+    User,
+)
+from app.quota import make_room
 from app.schemas import (
     ChannelBody,
     Id,
@@ -434,7 +443,10 @@ def post_message(channel_id: Id, body: MessageBody, ctx: Ctx, auth: Ready) -> di
                 channel=channel_id,
                 files=body.file_ids,
             )
+            # アップロードの取り消しで失わないよう、投稿済みのファイルは投稿が決まってから削除する
+            removed = make_room(ctx, db, auth, posting=message.id) if body.file_ids else []
             targets = member_ids(db, channel_id)
+            trimmed = {i: member_ids(db, i) for i in {file.channel_id for file in removed}}
     except IntegrityError:
         # 通信が途切れて同じ投稿が再送された場合は、登録済みのものを返す
         with ctx.db.read() as db:
@@ -448,7 +460,12 @@ def post_message(channel_id: Id, body: MessageBody, ctx: Ctx, auth: Ready) -> di
         if existing is None:
             raise HTTPException(409, "投稿できませんでした") from None
         return {"id": existing}
-    notify(ctx, targets, channel_id, "posted")
+    for file in removed:
+        remove_stored(ctx.settings, file.storage_name)
+    # 「posted」では新しい投稿だけを読み足すため、古い添付を削除した場合は全体を取り直させる
+    notify(ctx, targets, channel_id, "channel" if trimmed.pop(channel_id, None) else "posted")
+    for other, members in trimmed.items():
+        notify(ctx, members, other)
     return {"id": message.id}
 
 
@@ -466,6 +483,8 @@ def delete_message(message_id: Id, ctx: Ctx, auth: Ready) -> dict[str, bool]:
         files = list(db.scalars(select(StoredFile).where(StoredFile.message_id == message_id)))
         for file in files:
             db.delete(file)
+        # 容量の超過で削除したファイルも、名前を残さない
+        db.execute(delete(RemovedFile).where(RemovedFile.message_id == message_id))
         audit.record(
             db,
             ctx.now(),

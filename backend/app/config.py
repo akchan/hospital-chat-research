@@ -54,7 +54,8 @@ class Settings:
     orphan_file_ttl: timedelta = timedelta(hours=24)
     bulk_download_limit: int = 30
     bulk_preview_limit: int = 200
-    unposted_bytes_per_user: int = 500 * 1024 * 1024
+    # 添付ファイルの保存容量。投稿済みと未投稿を、それぞれこの量まで残す
+    storage_bytes_per_user: int = 100 * 1024 * 1024
     uploads_per_user: int = 2
     bulk_download_window: timedelta = timedelta(minutes=10)
     channels_per_hour: int = 30
