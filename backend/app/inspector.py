@@ -9,12 +9,14 @@ import json
 import logging
 import socket
 import struct
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
+from app import logsafe
 from app.inspection import MAX_REPLY, Inspection, inspect_safely, parse_reply
 
 logger = logging.getLogger("app")
@@ -103,5 +105,5 @@ def check() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logsafe.configure(sys.stderr)
     serve(SOCKET)

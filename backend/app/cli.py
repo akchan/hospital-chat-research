@@ -8,10 +8,11 @@ import os
 import sys
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, select, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from app import audit, backup, security, testdata
+from app import audit, backup, logsafe, security, testdata
 from app.bootstrap import build_context, migrate
 from app.channels import ensure_owners
 from app.clock import SystemClock
@@ -61,6 +62,7 @@ def replace_key(settings: Settings, now: datetime) -> int:
     if not settings.db_path.exists():
         raise backup.BackupError(f"DBがありません: {settings.db_path}")
     backup.refuse_while_running(settings)
+    backup.check_schema(settings.db_path)
     incoming = settings.key_path.with_name("totp.key.new")
     incoming.unlink(missing_ok=True)
     box = security.SecretBox(security.create_key(incoming))
@@ -73,15 +75,57 @@ def replace_key(settings: Settings, now: datetime) -> int:
                 user.totp_secret = box.encrypt(security.new_totp_secret(), user_context(user.id))
             db.execute(delete(LoginSession))
             audit.record(db, now, "key.replaced", actor_id=None, ip=None, users=len(users))
+            _check_no_sessions(db)
         # DBへの書き込みに失敗したときは、元の鍵と登録をそのまま使えるようにする
         os.replace(incoming, settings.key_path)
     except (OSError, SQLAlchemyError) as error:
         raise backup.BackupError(
-            f"鍵の交換に失敗しました: {error}\nAPIを起動する前に、もう一度実行してください"
+            f"鍵の交換に失敗しました: {logsafe.reason(error)}\n"
+            "APIを起動する前に、もう一度実行してください"
         ) from error
     finally:
         database.close()
     return len(users)
+
+
+def _check_no_sessions(db: Session) -> None:
+    db.flush()
+    if db.scalar(select(exists().select_from(LoginSession))):
+        raise backup.BackupError("ログインが残っています。DBが書き換えられたおそれがあります")
+
+
+def end_sessions_of_everyone(settings: Settings, now: datetime, *, disable_passwords: bool) -> None:
+    """全員のログインを解除する。APIの停止中に実行する。
+
+    disable_passwordsを指定すると、全員のパスワードも使えなくする。パスワードが漏れた可能性がある
+    場合に使う。管理者はrecover-adminで、他の利用者は管理画面のリセットで、仮パスワードを受け取る。
+    """
+    if not settings.db_path.exists():
+        raise backup.BackupError(f"DBがありません: {settings.db_path}")
+    backup.refuse_while_running(settings)
+    backup.check_schema(settings.db_path)
+    database = Database(settings.db_path)
+    try:
+        migrate(database)
+        with database.write() as db:
+            if disable_passwords:
+                # 誰も知らないパスワードのハッシュに置き換える
+                unknown = security.hash_password(security.new_temp_password())
+                db.execute(update(User).values(password_hash=unknown))
+            db.execute(delete(LoginSession))
+            audit.record(
+                db,
+                now,
+                "sessions.ended",
+                actor_id=None,
+                ip=None,
+                passwords_disabled=disable_passwords,
+            )
+            _check_no_sessions(db)
+    except (OSError, SQLAlchemyError) as error:
+        raise backup.BackupError(f"失敗しました: {logsafe.reason(error)}") from error
+    finally:
+        database.close()
 
 
 def seed(ctx: Context, count: int) -> None:
@@ -107,12 +151,15 @@ def test_code(ctx: Context, login_id: str | None) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     commands = parser.add_subparsers(dest="command", required=True)
     recover = commands.add_parser("recover-admin", help="管理者の仮パスワードを発行する")
     recover.add_argument("login_id")
     commands.add_parser("replace-key", help="二要素認証の暗号化の鍵を交換する（API停止中のみ）")
+    ending = commands.add_parser("end-sessions", help="全員のログインを解除する（API停止中のみ）")
+    ending.add_argument(
+        "--disable-passwords", action="store_true", help="全員のパスワードも使えなくする"
+    )
     commands.add_parser("backup", help="バックアップを作る")
     commands.add_parser("list-backups", help="バックアップの一覧")
     restoring = commands.add_parser("restore", help="バックアップから戻す（API停止中のみ）")
@@ -141,6 +188,17 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(str(error))
         print(f"鍵を交換しました。{count}人の認証アプリは、登録し直すまで使えません")
         return
+    if options.command == "end-sessions":
+        try:
+            end_sessions_of_everyone(
+                settings, SystemClock().now(), disable_passwords=options.disable_passwords
+            )
+        except backup.BackupError as error:
+            sys.exit(str(error))
+        print("全員のログインを解除しました")
+        if options.disable_passwords:
+            print("全員のパスワードも使えなくしました。管理者はrecover-adminを実行してください")
+        return
     if options.command == "list-backups":
         for path in backup.list_backups(settings):
             print(path.name)
@@ -165,4 +223,5 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    logsafe.configure(sys.stderr, logging.WARNING)
     main()

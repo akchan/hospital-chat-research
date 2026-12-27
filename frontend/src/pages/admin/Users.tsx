@@ -1,9 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useDeferredValue, useState } from "react";
 import { Cell, Pager, Table } from "./parts";
 import { UserDialog } from "./UserDialog";
-import { Alert, Badge, Button, buttonVariants, Input, Select } from "@/components/ui";
-import { api, errorMessage, type Me, type UserList } from "@/lib/api";
+import { Alert, Badge, Button, Input, Select } from "@/components/ui";
+import { api, downloadFile, errorMessage, type Me, type UserList } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 
 export function Users({ me }: { me: Me }) {
@@ -13,12 +13,15 @@ export function Users({ me }: { me: Me }) {
   const [page, setPage] = useState(1);
   const [openId, setOpenId] = useState<number | null>(null);
   const q = useDeferredValue(text.trim());
-  const filter = new URLSearchParams({ q, status });
-  if (inactive) filter.set("inactive", "true");
+  // 検索の言葉がURLに残らないよう、本文で送る
+  const filter = { q, status, inactive };
   const list = useQuery({
-    queryKey: ["admin", "users", filter.toString(), page],
-    queryFn: () => api<UserList>("GET", `/admin/users?${filter}&page=${page}`),
+    queryKey: ["admin", "users", filter, page],
+    queryFn: () => api<UserList>("POST", "/admin/users", { ...filter, page }),
     placeholderData: (previous) => previous,
+  });
+  const save = useMutation({
+    mutationFn: () => downloadFile("/admin/users.csv", "users.csv", filter),
   });
   const opened = list.data?.users.find((user) => user.id === openId);
   return (
@@ -62,15 +65,12 @@ export function Users({ me }: { me: Me }) {
           90日以上ログインなし
         </label>
         <span className="flex-1" />
-        <a
-          href={`/api/admin/users.csv?${filter}`}
-          download="users.csv"
-          className={buttonVariants({ variant: "outline" })}
-        >
+        <Button variant="outline" disabled={save.isPending} onClick={() => save.mutate()}>
           CSVで保存
-        </a>
+        </Button>
       </div>
       {list.isError && <Alert>{errorMessage(list.error)}</Alert>}
+      {save.isError && <Alert>{errorMessage(save.error)}</Alert>}
       <Table headers={["職員番号", "氏名", "所属", "状態", "最終ログイン", ""]}>
         {list.data?.users.map((user) => (
           <tr key={user.id}>

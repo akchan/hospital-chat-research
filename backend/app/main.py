@@ -22,7 +22,7 @@ from sqlalchemy import text
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import maintenance, testdata, views
+from app import logsafe, maintenance, testdata, views
 from app.bootstrap import announce_first_admin, build_context, create_first_admin
 from app.channels import publish_reads
 from app.clock import Clock
@@ -43,6 +43,8 @@ access = logging.getLogger("access")
 MAX_JSON_BYTES = 32 * 1024
 APP_DIR = f"{Path(__file__).parent}/"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+# メソッド名はクライアントが自由に決められるため、これ以外は記録しない
+LOGGED_METHODS = SAFE_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
 FIELD_NAMES = dict(
     [
         ("token", "登録用トークン"),
@@ -119,7 +121,7 @@ class GuardMiddleware:
                 json.dumps(
                     {
                         "type": "access",
-                        "method": scope["method"],
+                        "method": scope["method"] if scope["method"] in LOGGED_METHODS else "OTHER",
                         "path": path,
                         "status": status,
                         "ms": round((time.monotonic() - started) * 1000, 1),
@@ -260,14 +262,8 @@ def create_app(
     return app
 
 
-def configure_logging() -> None:
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-
-
 def production() -> FastAPI:
-    configure_logging()
+    logsafe.configure(sys.stdout)
     return create_app(Settings.from_env())
 
 

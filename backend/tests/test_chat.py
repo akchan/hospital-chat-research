@@ -67,7 +67,7 @@ def test_non_member_cannot_reach_anything(
             assert response.status_code == 404, (method, path, response.text)
         assert outsider.get("/api/channels").json() == []
         params = {"exclude_channel": channel}
-        assert outsider.get("/api/users", params=params).status_code == 404
+        assert outsider.post("/api/users", json=params).status_code == 404
 
 
 def test_missing_channel_looks_the_same(world: World, alice: Browser, bob: Browser) -> None:
@@ -433,15 +433,15 @@ def test_only_active_users_can_be_invited(
     admin.post(f"/api/admin/users/{bob.user_id}/suspend")
     body = {"name": "", "member_ids": [bob.user_id]}
     assert alice.post("/api/channels", json=body).status_code == 400
-    found = [u["id"] for u in alice.get("/api/users").json()["users"]]
+    found = [u["id"] for u in alice.post("/api/users", json={}).json()["users"]]
     assert bob.user_id not in found
 
 
 def test_user_search_does_not_reveal_login_id(world: World, alice: Browser, bob: Browser) -> None:
-    result = alice.get("/api/users", params={"q": "職員bob"})
+    result = alice.post("/api/users", json={"q": "職員bob"})
     assert [u["name"] for u in result.json()["users"]] == ["職員bob"]
     assert "login_id" not in result.text
-    assert alice.get("/api/users", params={"q": "%"}).json()["users"] == []
+    assert alice.post("/api/users", json={"q": "%"}).json()["users"] == []
 
 
 def test_channel_member_limit(
@@ -598,3 +598,100 @@ def test_views_are_kept_when_they_cannot_be_stored(
     messages(bob, channel)
     bob.post(f"/api/channels/{channel}/close")
     assert world.actions().count("channel.viewed") == 1
+
+
+def published(world: World, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """これ以降に送る通知の種類。"""
+    sent: list[str] = []
+    monkeypatch.setattr(world.ctx.hub, "publish", lambda _, item: sent.append(item["type"]))
+    return sent
+
+
+def test_only_changes_are_notified(
+    world: World, alice: Browser, bob: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = world.channel(alice, bob)
+    message = world.post(alice, channel, "連絡").json()["id"]
+    url = f"/api/messages/{message}/reactions/like"
+    sent = published(world, monkeypatch)
+    assert bob.delete(url).status_code == 200
+    assert sent == []
+    bob.put(url)
+    bob.put(url)
+    bob.delete(url)
+    bob.delete(url)
+    # 一覧や参加者を取り直させない種類で知らせる
+    assert sent == ["updated", "updated"]
+
+    sent.clear()
+    before = len(messages(alice, channel))
+    for name in ["", "  "]:
+        assert bob.patch(f"/api/channels/{channel}", json={"name": name}).status_code == 200
+    assert (sent, len(messages(alice, channel))) == ([], before)
+    bob.patch(f"/api/channels/{channel}", json={"name": "3階病棟"})
+    bob.patch(f"/api/channels/{channel}", json={"name": " 3階病棟 "})
+    assert (sent, len(messages(alice, channel))) == (["channel"], before + 1)
+    assert world.actions().count("channel.renamed") == 1
+
+    sent.clear()
+    before, actions = len(messages(alice, channel)), world.actions()
+    invite = f"/api/channels/{channel}/invite"
+    assert bob.post(invite, json={"user_ids": [alice.user_id]}).json() == {"invited": 0}
+    owner = f"/api/channels/{channel}/owner"
+    assert alice.post(owner, json={"user_id": alice.user_id}).status_code == 200
+    assert (sent, len(messages(alice, channel)), world.actions()) == ([], before, actions)
+
+
+def test_reactions_and_renames_are_limited(world: World, alice: Browser, bob: Browser) -> None:
+    world.ctx.channel_changes = Quota(3, timedelta(minutes=1))
+    channel = world.channel(alice, bob)
+    message = world.post(alice, channel, "連絡").json()["id"]
+    url = f"/api/messages/{message}/reactions/like"
+    assert bob.put(url).status_code == 200
+    assert bob.delete(url).status_code == 200
+    assert bob.patch(f"/api/channels/{channel}", json={"name": "a"}).status_code == 200
+    refused = bob.put(url)
+    assert refused.status_code == 429
+    assert "1分間に3回まで" in refused.json()["detail"]
+    assert bob.patch(f"/api/channels/{channel}", json={"name": "b"}).status_code == 429
+    assert alice.get(f"/api/channels/{channel}").json()["name"] == "a"
+    # 変化のない操作は数えず、他の人にも影響しない
+    assert bob.delete(url).status_code == 200
+    assert alice.patch(f"/api/channels/{channel}", json={"name": "c"}).status_code == 200
+    world.clock.advance(minutes=1)
+    maintenance.run_once(world.ctx)
+    assert world.ctx.channel_changes._used == {}
+    assert bob.put(url).status_code == 200
+
+
+def test_old_channel_names_are_not_kept_in_history(
+    world: World, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    for name in ["患者Aの転棟", "連絡"]:
+        alice.patch(f"/api/channels/{channel}", json={"name": name})
+    events = [m for m in messages(bob, channel) if m["kind"] == "renamed"]
+    assert [m["body"] for m in events] == ["", ""]
+    assert "患者A" not in bob.get(f"/api/channels/{channel}/messages").text
+
+
+def test_rejoined_author_cannot_delete_earlier_message(
+    world: World, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    message = world.post(bob, channel, "以前の投稿").json()["id"]
+    alice.post(f"/api/channels/{channel}/remove", json={"user_id": bob.user_id})
+    alice.post(f"/api/channels/{channel}/invite", json={"user_ids": [bob.user_id]})
+    assert bob.delete(f"/api/messages/{message}").status_code == 404
+    assert "以前の投稿" in [m["body"] for m in messages(alice, channel)]
+
+
+def test_direction_controls_are_removed_from_messages(
+    world: World, alice: Browser, bob: Browser
+) -> None:
+    channel = world.channel(alice, bob)
+    controls = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    # 絵文字をつなぐU+200Dは残す
+    assert world.post(alice, channel, f"{controls}確認 👨\u200d👩{controls}").status_code == 201
+    assert messages(bob, channel)[0]["body"] == "確認 👨\u200d👩"
+    assert world.post(alice, channel, controls).status_code == 400

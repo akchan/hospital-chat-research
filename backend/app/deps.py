@@ -90,6 +90,18 @@ def find_session(ctx: Context, db: Session, token: str) -> tuple[LoginSession, U
     return session, user, step
 
 
+def extends_session(request: Request) -> bool:
+    """利用者の操作による通信かを返す。自動の通信だけでは、無操作の期限を延ばさない。"""
+    path = request.url.path
+    # SSEの接続の維持、画面に出た添付の読み込み、閲覧の終了の通知は、操作がなくても送られる
+    if path == "/api/events" or path.endswith("/close"):
+        return False
+    if request.method == "GET" and path.startswith("/api/files/"):
+        return False
+    # 直前に操作がない画面は、このヘッダーを付ける（frontend/src/lib/api.ts）
+    return request.headers.get("x-idle") != "1"
+
+
 def any_session(request: Request, ctx: Ctx, ip: ClientIp) -> Auth:
     token = request.cookies.get(COOKIE)
     if not token:
@@ -99,8 +111,7 @@ def any_session(request: Request, ctx: Ctx, ip: ClientIp) -> Auth:
     if found is None:
         raise HTTPException(401, "ログインしてください")
     session, user, step = found
-    # SSEの接続を維持しているだけでは期限を延ばさない
-    if request.url.path != "/api/events" and ctx.now() - session.last_seen_at > TOUCH_INTERVAL:
+    if extends_session(request) and ctx.now() - session.last_seen_at > TOUCH_INTERVAL:
         with ctx.db.write() as db:
             db.execute(
                 update(LoginSession)

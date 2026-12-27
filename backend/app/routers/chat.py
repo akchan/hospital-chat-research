@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -52,6 +53,7 @@ from app.schemas import (
     MessageBody,
     ReadBody,
     RenameBody,
+    UserSearchBody,
     clean_line,
 )
 from app.storage import remove_stored
@@ -63,6 +65,8 @@ USER_PAGE = 20
 HEARTBEAT = 15
 # 画面では99件を超えると「99+」と表示する。何万件も放置されていても、数えるのはここまでにする
 MAX_UNREAD = 100
+# 表示の向きを変える文字。本文に残すと、リンクの文字列を逆順にして別のURLに見せかけられる
+BIDI_CONTROLS = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def like_pattern(value: str) -> str:
@@ -79,17 +83,11 @@ def optional_name(value: str) -> str | None:
         raise HTTPException(400, f"チャンネル名: {error}") from error
 
 
-@router.get("/users")
-def search_users(
-    ctx: Ctx,
-    auth: Ready,
-    q: Annotated[str, Query(max_length=50)] = "",
-    page: Annotated[int, Query(ge=1, le=1000)] = 1,
-    exclude_channel: Id | None = None,
-) -> dict[str, Any]:
+@router.post("/users")
+def search_users(body: UserSearchBody, ctx: Ctx, auth: Ready) -> dict[str, Any]:
     """招待する相手の検索。職員番号では検索できず、結果にも含めない。"""
     query = select(User).where(User.status == "approved", User.id != auth.user_id)
-    for word in q.split():
+    for word in body.q.split():
         pattern = like_pattern(word)
         query = query.where(
             or_(
@@ -98,13 +96,13 @@ def search_users(
             )
         )
     with ctx.db.read() as db:
-        if exclude_channel is not None:
-            membership(db, exclude_channel, auth.user_id)
-            query = query.where(User.id.not_in(member_ids(db, exclude_channel)))
+        if body.exclude_channel is not None:
+            membership(db, body.exclude_channel, auth.user_id)
+            query = query.where(User.id.not_in(member_ids(db, body.exclude_channel)))
         rows = list(
             db.scalars(
                 query.order_by(User.department, User.display_name, User.id)
-                .offset((page - 1) * USER_PAGE)
+                .offset((body.page - 1) * USER_PAGE)
                 .limit(USER_PAGE + 1)
             )
         )
@@ -214,6 +212,14 @@ def _check_quota(ctx: Context, auth: Auth, *, invited: int, creating: bool = Fal
     raise HTTPException(429, f"{limit}。時間をおいてやり直してください")
 
 
+def _count_change(ctx: Context, auth: Auth) -> None:
+    """通知を受けた参加者全員が取り直すため、1人が起こせる回数を抑える。"""
+    if not ctx.channel_changes.allows(auth.user_id, ctx.now()):
+        limit = f"リアクションと名前の変更は、合わせて1分間に{ctx.channel_changes.limit}回までです"
+        raise HTTPException(429, f"{limit}。時間をおいてやり直してください")
+    ctx.channel_changes.add(auth.user_id, ctx.now())
+
+
 @router.post("/channels", status_code=201)
 def create_channel(body: ChannelBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
     name = optional_name(body.name)
@@ -275,8 +281,12 @@ def rename_channel(
     with ctx.db.write() as db:
         membership(db, channel_id, auth.user_id)
         channel = db.get_one(Channel, channel_id)
+        if name == channel.name:
+            return {"name": name}
+        _count_change(ctx, auth)
         channel.name = name
-        post_event(ctx, db, channel_id, "renamed", auth.user_id, body=name or "")
+        # 名前に患者情報を書いても変え直して消せるよう、履歴には名前を残さない
+        post_event(ctx, db, channel_id, "renamed", auth.user_id)
         audit.record(
             db,
             ctx.now(),
@@ -296,6 +306,9 @@ def invite(channel_id: Id, body: InviteBody, ctx: Ctx, auth: Ready) -> dict[str,
         membership(db, channel_id, auth.user_id)
         current = set(member_ids(db, channel_id))
         users = [u for u in approved_users(db, body.user_ids) if u.id not in current]
+        # 何も変わらないときは、参加者に一覧などを取り直させない
+        if not users:
+            return {"invited": 0}
         _check_quota(ctx, auth, invited=len(users))
         for user in users:
             event = post_event(ctx, db, channel_id, "invited", auth.user_id, user.id)
@@ -348,6 +361,9 @@ def leave_channel(
 def change_owner(channel_id: Id, body: MemberBody, ctx: Ctx, auth: Ready) -> dict[str, bool]:
     with ctx.db.write() as db:
         channel = owned_channel(db, channel_id, auth.user_id)
+        # 何も変わらないときは、参加者に一覧などを取り直させない
+        if body.user_id == channel.owner_id:
+            return {"ok": True}
         transfer_owner(ctx, db, channel, body.user_id, auth)
         targets = member_ids(db, channel_id)
     notify(ctx, targets, channel_id)
@@ -405,7 +421,7 @@ def list_messages(
 
 @router.post("/channels/{channel_id}/messages", status_code=201)
 def post_message(channel_id: Id, body: MessageBody, ctx: Ctx, auth: Ready) -> dict[str, int]:
-    text = body.body.replace("\r\n", "\n").replace("\0", "").strip()
+    text = BIDI_CONTROLS.sub("", body.body.replace("\r\n", "\n").replace("\0", "")).strip()
     if not text and not body.file_ids:
         raise HTTPException(400, "メッセージを入力してください")
     if len(set(body.file_ids)) != len(body.file_ids):
@@ -524,12 +540,16 @@ def _react(ctx: Ctx, auth: Ready, message_id: int, kind: str, *, on: bool) -> di
         if on and message.author_id == auth.user_id:
             raise HTTPException(400, "自分の投稿にはリアクションを付けられません")
         current = db.get(Reaction, (message_id, auth.user_id, kind))
-        if on and current is None:
+        if on == (current is not None):
+            return {"ok": True}
+        _count_change(ctx, auth)
+        if current is None:
             db.add(Reaction(message_id=message_id, user_id=auth.user_id, kind=kind))
-        elif not on and current is not None:
+        else:
             db.delete(current)
         targets = member_ids(db, message.channel_id)
-    notify(ctx, targets, message.channel_id)
+    # 一覧や参加者は変わらないため、画面にはメッセージだけを取り直させる
+    notify(ctx, targets, message.channel_id, "updated")
     return {"ok": True}
 
 

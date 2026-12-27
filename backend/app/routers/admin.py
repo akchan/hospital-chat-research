@@ -8,25 +8,30 @@ import json
 import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Response
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app import audit, security, views
 from app.channels import ensure_owners, leave, member_ids, notify
 from app.context import Context
-from app.deps import Admin, Auth, Ctx, end_sessions
+from app.deps import Admin, Auth, Ctx, end_sessions, own_session
 from app.models import AuditLog, Membership, RegistrationToken, TokenBatch, User
 from app.routers.chat import like_pattern
 from app.schemas import (
     AdminFlagBody,
+    AuditFilterBody,
+    AuditListBody,
     ConfirmationBody,
     DecideBody,
     Id,
     ProfileBody,
+    SuspendBody,
     TokenIssueBody,
+    UserFilterBody,
+    UserListBody,
 )
 from app.verification import reauthenticated
 from app.workers import heavy_query, uses_password_hash
@@ -36,8 +41,8 @@ router = APIRouter(prefix="/api/admin")
 PAGE = 50
 INACTIVE = timedelta(days=90)
 CSV_LIMIT = 100_000
-Page = Annotated[int, Query(ge=1, le=100_000)]
-Text = Annotated[str, Query(max_length=50)]
+# 全チャンネルからの退出は、syslogで1件が大きくなりすぎないように分けて記録する
+LEFT_PER_RECORD = 500
 
 
 def csv_response(filename: str, header: list[str], rows: Iterable[list[Any]]) -> Response:
@@ -59,6 +64,17 @@ def _safe_cell(value: Any) -> str:
     text = "" if value is None else str(value)
     head = unicodedata.normalize("NFKC", text).lstrip()[:1]
     return f"'{text}" if head and head in "=+-@" else text
+
+
+def _check_operator(db: Session, auth: Auth) -> None:
+    """書き込みのロックを取った後に、操作者が今も利用できる管理者かを調べ直す。
+
+    認証は別のトランザクションなので、その後に停止や権限の解除が行われているかもしれない。
+    """
+    own_session(db, auth)
+    operator = db.get_one(User, auth.user_id)
+    if operator.status != "approved" or not operator.is_admin:
+        raise HTTPException(403, "管理者だけが利用できます")
 
 
 # ---- 登録用トークン ----
@@ -120,6 +136,7 @@ def issue_tokens(body: TokenIssueBody, ctx: Ctx, auth: Admin) -> dict[str, Any]:
 @router.post("/token-batches/{batch_id}/revoke")
 def revoke_batch(batch_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     with ctx.db.write() as db:
+        _check_operator(db, auth)
         batch = db.get(TokenBatch, batch_id)
         if batch is None:
             raise HTTPException(404, "発行番号が見つかりません")
@@ -182,18 +199,11 @@ def _user_filter(
     return query
 
 
-@router.get("/users")
+@router.post("/users")
 @heavy_query
-def list_users(
-    ctx: Ctx,
-    auth: Admin,
-    status: Text = "registered",
-    q: Text = "",
-    department: Text = "",
-    inactive: bool = False,
-    page: Page = 1,
-) -> dict[str, Any]:
-    query = _user_filter(ctx, status, q, department, inactive)
+def list_users(body: UserListBody, ctx: Ctx, auth: Admin) -> dict[str, Any]:
+    status, page = body.status, body.page
+    query = _user_filter(ctx, status, body.q, body.department, body.inactive)
     with ctx.db.read() as db:
         total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
         rows = db.scalars(
@@ -213,17 +223,11 @@ def list_users(
     return {"users": users, "total": total, "page_size": PAGE, "departments": departments}
 
 
-@router.get("/users.csv")
+@router.post("/users.csv")
 @heavy_query
-def export_users(
-    ctx: Ctx,
-    auth: Admin,
-    status: Text = "registered",
-    q: Text = "",
-    department: Text = "",
-    inactive: bool = False,
-) -> Response:
-    query = _user_filter(ctx, status, q, department, inactive).order_by(User.login_id)
+def export_users(body: UserFilterBody, ctx: Ctx, auth: Admin) -> Response:
+    found = _user_filter(ctx, body.status, body.q, body.department, body.inactive)
+    query = found.order_by(User.login_id)
     with ctx.db.write() as db:
         rows = [_user_dict(ctx, user) for user in db.scalars(query.limit(CSV_LIMIT))]
         audit.record(
@@ -251,6 +255,7 @@ def export_users(
 def decide(body: DecideBody, ctx: Ctx, auth: Admin) -> dict[str, int]:
     ids = set(body.user_ids)
     with ctx.db.write() as db:
+        _check_operator(db, auth)
         users = list(db.scalars(select(User).where(User.id.in_(ids), User.status == "pending")))
         if len(users) != len(ids):
             raise HTTPException(409, "処理済みの申請が含まれています。一覧を更新してください")
@@ -273,16 +278,23 @@ def decide(body: DecideBody, ctx: Ctx, auth: Admin) -> dict[str, int]:
 
 
 def _change(
-    ctx: Context, auth: Auth, user_id: int, action: str, apply: Callable[[Session, User], None],
+    ctx: Context, auth: Auth, user_id: int, action: str,
+    apply: Callable[[Session, User], dict[str, Any] | None],
     credential: str | None = None, **detail: Any,
 ) -> None:  # fmt: skip
-    """credentialを渡すと、操作者の本人確認をしてから変更する。"""
+    """credentialを渡すと、操作者の本人確認をしてから変更する。
+
+    applyが返した項目は、監査ログのdetailに加える。
+    """
     opened = ctx.db.write() if credential is None else reauthenticated(ctx, auth, credential)
     with opened as db:
+        # 本人確認をする場合は、reauthenticatedの中で調べ直している
+        if credential is None:
+            _check_operator(db, auth)
         user = db.get(User, user_id)
         if user is None or user.status not in {"approved", "suspended"}:
             raise HTTPException(404, "ユーザが見つかりません")
-        apply(db, user)
+        applied = apply(db, user) or {}
         audit.record(
             db,
             ctx.now(),
@@ -291,6 +303,7 @@ def _change(
             ip=auth.ip,
             target=f"user:{user_id}",
             **detail,
+            **applied,
         )
 
 
@@ -305,16 +318,28 @@ def _keep_one_admin(db: Session, user: User) -> None:
 
 
 @router.post("/users/{user_id}/suspend")
-def suspend(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
-    def apply(db: Session, user: User) -> None:
+@uses_password_hash
+def suspend(user_id: Id, ctx: Ctx, auth: Admin, body: SuspendBody | None = None) -> dict[str, bool]:
+    credential = body.credential if body else None
+
+    def apply(db: Session, user: User) -> dict[str, Any] | None:
         _keep_one_admin(db, user)
+        # 停止は権限も外すため、対象が管理者のときは、権限の解除と同じく本人確認を求める
+        admin_removed = user.is_admin
+        if admin_removed and credential is None:
+            raise HTTPException(
+                400, "管理者を停止するには本人確認が必要です。画面を読み込み直してください"
+            )
         user.status = "suspended"
+        # 再開は本人確認なしでできるため、権限を残さない
+        user.is_admin = False
         end_sessions(db, user.id)
         channels.update(_leave_channels(ctx, db, auth, user.id))
+        return {"admin_removed": True} if admin_removed else None
 
     channels: dict[int, list[int]] = {}
     views.flush(ctx)
-    _change(ctx, auth, user_id, "user.suspended", apply)
+    _change(ctx, auth, user_id, "user.suspended", apply, credential)
     ctx.hub.close(user_id=user_id)
     for channel_id, user_ids in channels.items():
         notify(ctx, user_ids, channel_id)
@@ -324,7 +349,11 @@ def suspend(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 @router.post("/users/{user_id}/resume")
 def resume(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
+        if user.status != "suspended":
+            raise HTTPException(409, "停止中の利用者だけを再開できます")
         user.status = "approved"
+        # 停止で権限を外す前のバージョンで停止した人は、権限が残っている
+        user.is_admin = False
         # 停止時に退出させる前のバージョンで停止した人は、参加したままになっている
         channels.update(ensure_owners(ctx, db, user.id, auth))
 
@@ -338,23 +367,37 @@ def resume(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, bool]:
 @router.patch("/users/{user_id}")
 def update_profile(user_id: Id, body: ProfileBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
     def apply(db: Session, user: User) -> None:
+        # 投稿者や操作者の名前は今の値で表示するため、変更前の値は監査ログにだけ残る
+        before.update(display_name=user.display_name, department=user.department)
+        after.update(display_name=body.display_name, department=body.department)
         user.display_name = body.display_name
         user.department = body.department
 
-    _change(ctx, auth, user_id, "user.profile_changed", apply)
+    before: dict[str, str] = {}
+    after: dict[str, str] = {}
+    _change(ctx, auth, user_id, "user.profile_changed", apply, before=before, after=after)
     return {"ok": True}
 
 
 @router.post("/users/{user_id}/admin")
 @uses_password_hash
 def set_admin(user_id: Id, body: AdminFlagBody, ctx: Ctx, auth: Admin) -> dict[str, bool]:
+    granted = False
+
     def apply(db: Session, user: User) -> None:
+        nonlocal granted
         if not body.is_admin:
             _keep_one_admin(db, user)
+        granted = body.is_admin and not user.is_admin
         user.is_admin = body.is_admin
+        if granted:
+            # 付与の前に作られたCookieに、そのまま権限を持たせない
+            end_sessions(db, user.id)
 
     action = "admin.granted" if body.is_admin else "admin.revoked"
     _change(ctx, auth, user_id, action, apply, body.credential)
+    if granted:
+        ctx.hub.close(user_id=user_id)
     return {"ok": True}
 
 
@@ -438,6 +481,7 @@ def channel_count(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, int]:
 def leave_all(user_id: Id, ctx: Ctx, auth: Admin) -> dict[str, int]:
     views.flush(ctx)
     with ctx.db.write() as db:
+        _check_operator(db, auth)
         user = db.get(User, user_id)
         if user is None or user.status not in {"approved", "suspended"}:
             raise HTTPException(404, "ユーザが見つかりません")
@@ -455,15 +499,18 @@ def _leave_channels(ctx: Context, db: Session, auth: Auth, user_id: int) -> dict
         leave(ctx, db, member, auth)
         views.close(ctx, db, user_id, member.channel_id)
         targets[member.channel_id] = [*member_ids(db, member.channel_id), user_id]
-    audit.record(
-        db,
-        ctx.now(),
-        "user.left_all",
-        actor_id=auth.user_id,
-        ip=auth.ip,
-        target=f"user:{user_id}",
-        channels=sorted(targets),
-    )
+    left = sorted(targets)
+    # 参加中のチャンネルがなくても、操作したことを1件は残す
+    for start in range(0, max(len(left), 1), LEFT_PER_RECORD):
+        audit.record(
+            db,
+            ctx.now(),
+            "user.left_all",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=f"user:{user_id}",
+            channels=left[start : start + LEFT_PER_RECORD],
+        )
     return targets
 
 
@@ -532,19 +579,11 @@ def _audit_actions(db: Session) -> list[str]:
     return list(db.scalars(select(found.c.action).where(found.c.action.is_not(None))))
 
 
-@router.get("/audit")
+@router.post("/audit")
 @heavy_query
-def list_audit(
-    ctx: Ctx,
-    auth: Admin,
-    actor: Text = "",
-    action: Text = "",
-    attention: bool = False,
-    since: datetime | None = None,
-    until: datetime | None = None,
-    page: Page = 1,
-) -> dict[str, Any]:
-    where = _audit_filter(actor.strip(), action, attention, since, until)
+def list_audit(body: AuditListBody, ctx: Ctx, auth: Admin) -> dict[str, Any]:
+    page = body.page
+    where = _audit_filter(body.actor.strip(), body.action, body.attention, body.since, body.until)
     # 検索の間、投稿などの書き込みを待たせないよう、読み取りを先に済ませる
     with ctx.db.read() as db:
         rows = _audit_rows(db, where, (page - 1) * PAGE, PAGE + 1)
@@ -554,23 +593,35 @@ def list_audit(
     return {"entries": rows[:PAGE], "more": len(rows) > PAGE, "actions": actions}
 
 
-@router.get("/audit.csv")
+@router.post("/audit.csv")
 @heavy_query
-def export_audit(
-    ctx: Ctx,
-    auth: Admin,
-    actor: Text = "",
-    action: Text = "",
-    attention: bool = False,
-    since: datetime | None = None,
-    until: datetime | None = None,
-) -> Response:
+def export_audit(body: AuditFilterBody, ctx: Ctx, auth: Admin) -> Response:
+    actor, action, attention = body.actor, body.action, body.attention
+    since, until = body.since, body.until
     where = _audit_filter(actor.strip(), action, attention, since, until)
     with ctx.db.read() as db:
-        rows = _audit_rows(db, where, 0, CSV_LIMIT)
+        # 打ち切ったファイルは全件に見えるため、超える場合は出力しない
+        rows = _audit_rows(db, where, 0, CSV_LIMIT + 1)
+    if len(rows) > CSV_LIMIT:
+        raise HTTPException(
+            400, f"{CSV_LIMIT:,}件を超えるため、保存できません。期間を絞ってください"
+        )
+    filters = {
+        "actor": actor.strip(),
+        "action": action,
+        "attention": attention,
+        "since": since.isoformat() if since else None,
+        "until": until.isoformat() if until else None,
+    }
     with ctx.db.write() as db:
         audit.record(
-            db, ctx.now(), "audit.exported", actor_id=auth.user_id, ip=auth.ip, count=len(rows)
+            db,
+            ctx.now(),
+            "audit.exported",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            count=len(rows),
+            filters={key: value for key, value in filters.items() if value},
         )
     return csv_response(
         "audit.csv",

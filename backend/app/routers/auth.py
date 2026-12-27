@@ -6,14 +6,14 @@ from typing import Any
 
 import segno
 from fastapi import APIRouter, HTTPException, Response
-from sqlalchemy import delete, exists, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, exists, select, text
 from sqlalchemy.orm import Session
 
 from app import audit, security
 from app.context import Context
 from app.deps import (
     AnySession,
+    Auth,
     ClientIp,
     Ctx,
     clear_cookie,
@@ -37,6 +37,8 @@ IP_BLOCKED = "失敗が続いたため、しばらく受け付けられません
 
 
 TOO_MANY_CHECKS = "試した回数が多すぎます。15分ほど待ってからやり直してください"
+# パスワードの確認まで済み、コードの入力を待つセッションを、1人につき何件まで残すか
+CODE_WAITING_LIMIT = 5
 
 
 def _allow_password_check(ctx: Context, key: str) -> bool:
@@ -64,20 +66,36 @@ def register(body: RegisterBody, ctx: Ctx, ip: ClientIp) -> dict[str, str]:
     if not usable:
         _ip_failure(ctx, ip, "registration")
         raise HTTPException(400, "登録用トークンが正しくないか、使用済みか、期限が切れています")
+    # 登録済みの職員番号を何度も調べられないようにする
+    if ctx.registration_conflicts.blocked(token_hash, ctx.now()):
+        raise HTTPException(429, TOO_MANY_CHECKS)
     # 強さの判定は計算量が多いため、同じトークンで何度も実行させない
     if not _allow_password_check(ctx, f"token:{token_hash}"):
         raise HTTPException(429, TOO_MANY_CHECKS)
-    problem = security.password_problem(body.password, body.login_id, body.display_name)
+    problem = security.password_problem(
+        body.password,
+        body.login_id,
+        body.display_name,
+        (body.department, *ctx.settings.password_deny_words),
+    )
     if problem:
         raise HTTPException(400, problem)
     password_hash = security.hash_password(body.password)
-    try:
-        with ctx.db.write() as db:
-            token = _find_token(ctx, db, token_hash)
-            if token is None:
-                raise HTTPException(
-                    400, "登録用トークンが正しくないか、使用済みか、期限が切れています"
-                )
+    with ctx.db.write() as db:
+        token = _find_token(ctx, db, token_hash)
+        # 同時に送られても上限を超えないよう、書き込みのロックを取った後に調べ直す。
+        # ロックは最初の問い合わせで取るため、_find_tokenより後に調べる
+        if ctx.registration_conflicts.blocked(token_hash, ctx.now()):
+            raise HTTPException(429, TOO_MANY_CHECKS)
+        if token is None:
+            raise HTTPException(400, "登録用トークンが正しくないか、使用済みか、期限が切れています")
+        taken = db.scalar(
+            select(exists().where(User.login_id == body.login_id, User.status != "rejected"))
+        )
+        if taken:
+            ctx.registration_conflicts.fail(token_hash, ctx.now())
+            audit.record(db, ctx.now(), "registration.conflict", actor_id=None, ip=ip)
+        else:
             token.used_on = ctx.now().date()
             user = User(
                 login_id=body.login_id,
@@ -98,10 +116,11 @@ def register(body: RegisterBody, ctx: Ctx, ip: ClientIp) -> dict[str, str]:
                 ip=ip,
                 target=f"user:{user.id}",
             )
-    except IntegrityError as error:
+    if taken:
+        _ip_failure(ctx, ip, "registration")
         raise HTTPException(
             409, "この職員番号は登録済みか申請中です。心当たりがなければ管理者に連絡してください"
-        ) from error
+        )
     return {"status": "pending"}
 
 
@@ -141,6 +160,16 @@ def _lock(ctx: Context, db: Session, user: User, ip: str) -> None:
     audit.record(db, ctx.now(), "login.locked", actor_id=user.id, ip=ip, target=f"user:{user.id}")
 
 
+def _write_without_change(ctx: Context) -> None:
+    """失敗回数を書き込まない場合も、同じ回数の書き込みをして、応答時間の差をなくす。
+
+    値が変わらないUPDATEはディスクに書かれないため、DBのヘッダーを同じ値で書き直す。
+    """
+    with ctx.db.write() as db:
+        version = db.execute(text("PRAGMA user_version")).scalar_one()
+        db.execute(text(f"PRAGMA user_version = {int(version)}"))
+
+
 def _attempt_failed(ctx: Context, user_id: int, ip: str, reason: str) -> None:
     with ctx.db.write() as db:
         user = db.get_one(User, user_id)
@@ -158,6 +187,17 @@ def _attempt_failed(ctx: Context, user_id: int, ip: str, reason: str) -> None:
             if ctx.settings.totp_required and user.totp_secret:
                 _end_unverified(db, user_id)
     _ip_failure(ctx, ip, "login")
+
+
+def _trim_code_waiting(db: Session, user_id: int) -> None:
+    """コードの入力待ちのセッションは、新しいものだけを残す。"""
+    older = (
+        select(LoginSession.id)
+        .where(LoginSession.user_id == user_id, LoginSession.totp_verified.is_(False))
+        .order_by(LoginSession.id.desc())
+        .offset(CODE_WAITING_LIMIT)
+    )
+    db.execute(delete(LoginSession).where(LoginSession.id.in_(older)))
 
 
 def _end_unverified(db: Session, user_id: int) -> None:
@@ -182,6 +222,8 @@ def login(body: LoginBody, response: Response, ctx: Ctx, ip: ClientIp) -> dict[s
             )
         )
     allowed = user is not None and _reserve_attempt(ctx, user.id, ip)
+    if not allowed:
+        _write_without_change(ctx)
     matched = security.verify_password(
         user.password_hash if user is not None and allowed else None, body.password
     )
@@ -211,6 +253,16 @@ def login(body: LoginBody, response: Response, ctx: Ctx, ip: ClientIp) -> dict[s
             if step == "totp":
                 # 予約した1回分だけ戻す。0に戻すのはコードの確認が済んでから
                 current.failed_count = max(0, current.failed_count - 1)
+                _trim_code_waiting(db, current.id)
+                # パスワードが当たったことは、コードの入力まで進まなくても残す
+                audit.record(
+                    db,
+                    now,
+                    "login.password_accepted",
+                    actor_id=current.id,
+                    ip=ip,
+                    target=f"user:{current.id}",
+                )
             else:
                 _login_succeeded(ctx, db, current, ip)
     if failure is not None:
@@ -304,6 +356,45 @@ def activate_totp(body: CodeBody, response: Response, ctx: Ctx, auth: AnySession
     return {"step": "ready"}
 
 
+def _check_change_blocked(ctx: Context, key: str) -> None:
+    if ctx.password_change_throttle.blocked(key, ctx.now()):
+        raise HTTPException(429, "失敗が続いたため、しばらく変更できません")
+
+
+def _settle_password_check(ctx: Context, auth: Auth, key: str, matched: bool) -> None:
+    """現在のパスワードの照合結果を確定する。誤りは数えて記録する。"""
+    with ctx.db.write() as db:
+        # 同時に大量に試しても上限を超えないよう、書き込みのロックを取った後に調べ直す。
+        # 上限に達していれば、当たっていても結果を返さない。
+        # ロックは最初の問い合わせで取るため、own_sessionより後に調べる
+        own_session(db, auth)
+        _check_change_blocked(ctx, key)
+        if matched:
+            return
+        now = ctx.now()
+        target = f"user:{auth.user_id}"
+        audit.record(
+            db,
+            now,
+            "login.failed",
+            actor_id=auth.user_id,
+            ip=auth.ip,
+            target=target,
+            reason="password_change",
+        )
+        if ctx.password_change_throttle.fail(key, now):
+            audit.record(
+                db,
+                now,
+                "password.change_blocked",
+                actor_id=auth.user_id,
+                ip=auth.ip,
+                target=target,
+            )
+    # 接続元の失敗回数はロックの外で数える。_ip_failureが別の書き込みをするため
+    _ip_failure(ctx, auth.ip, "login")
+
+
 @router.post("/auth/password")
 @uses_password_hash
 def change_password(
@@ -313,41 +404,47 @@ def change_password(
         raise HTTPException(403, "この操作はまだ利用できません")
     if not _allow_password_check(ctx, f"user:{auth.user_id}"):
         raise HTTPException(429, TOO_MANY_CHECKS)
-    if not _reserve_attempt(ctx, auth.user_id, auth.ip):
-        raise HTTPException(429, "失敗が続いたため、しばらく変更できません")
+    # ログインの失敗とは分けて数える。職員番号を知る人がログインにわざと失敗しても、
+    # ログイン済みの本人はパスワードを変更できる
+    key = str(auth.user_id)
+    _check_change_blocked(ctx, key)
     with ctx.db.read() as db:
         user = db.get_one(User, auth.user_id)
-    if not security.verify_password(user.password_hash, body.current_password):
-        _attempt_failed(ctx, auth.user_id, auth.ip, "password_change")
+    matched = security.verify_password(user.password_hash, body.current_password)
+    _settle_password_check(ctx, auth, key, matched)
+    if not matched:
         raise HTTPException(400, "現在のパスワードが正しくありません")
     if body.new_password == body.current_password:
         problem: str | None = "現在と異なるパスワードにしてください"
     else:
-        problem = security.password_problem(body.new_password, user.login_id, user.display_name)
-    new_hash = "" if problem else security.hash_password(body.new_password)
-    with ctx.db.write() as db:
-        current = db.get_one(User, auth.user_id)
-        current.failed_count = max(0, current.failed_count - 1)
-        if not problem:
-            if current.password_hash != user.password_hash:
-                raise HTTPException(409, "パスワードが変更されています。ログインし直してください")
-            verified = own_session(db, auth).totp_verified
-            current.password_hash = new_hash
-            current.must_change_password = False
-            current.temp_password_expires_at = None
-            end_sessions(db, current.id)
-            token, fresh = start_session(ctx, db, current.id, totp_verified=verified)
-            step = next_step(ctx, current, fresh)
-            audit.record(
-                db,
-                ctx.now(),
-                "password.changed",
-                actor_id=current.id,
-                ip=auth.ip,
-                target=f"user:{current.id}",
-            )
+        problem = security.password_problem(
+            body.new_password,
+            user.login_id,
+            user.display_name,
+            (user.department, *ctx.settings.password_deny_words),
+        )
     if problem:
         raise HTTPException(400, problem)
+    new_hash = security.hash_password(body.new_password)
+    with ctx.db.write() as db:
+        current = db.get_one(User, auth.user_id)
+        if current.password_hash != user.password_hash:
+            raise HTTPException(409, "パスワードが変更されています。ログインし直してください")
+        verified = own_session(db, auth).totp_verified
+        current.password_hash = new_hash
+        current.must_change_password = False
+        current.temp_password_expires_at = None
+        end_sessions(db, current.id)
+        token, fresh = start_session(ctx, db, current.id, totp_verified=verified)
+        step = next_step(ctx, current, fresh)
+        audit.record(
+            db,
+            ctx.now(),
+            "password.changed",
+            actor_id=current.id,
+            ip=auth.ip,
+            target=f"user:{current.id}",
+        )
     ctx.hub.close(user_id=auth.user_id, renewed_session_id=auth.session_id)
     set_cookie(ctx, response, token)
     return {"step": step}

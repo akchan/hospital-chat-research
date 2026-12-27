@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
 import stat
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
@@ -16,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 
 from app.config import Settings
+from app.logsafe import reason
+from app.models import AUDIT_TRIGGERS
 
 PREFIX = "backup-"
 DB_NAME = "chat.sqlite3"
@@ -23,6 +27,20 @@ LOCK_NAME = ".lock"
 MB = 1024 * 1024
 # 書き換えられたDBの番号を引き継いで、新しい記録を作れなくなるのを防ぐ
 MAX_LAST_ID = 10**12
+# 書き換えられたDBへの問い合わせが終わらず、ロックを持ったままにならないようにする。
+# 1つの接続を使える時間の上限で、大きなDBの整合性検査も終わる長さにする
+QUERY_SECONDS = 1800.0
+# 時間を調べる間隔（SQLiteの仮想マシンの命令数）
+PROGRESS_STEPS = 1000
+# 復元やバックアップで問い合わせるテーブル
+QUERIED_TABLES = {
+    "users",
+    "memberships",
+    "messages",
+    "files",
+    "removed_files",
+    "sqlite_sequence",
+}
 
 
 class BackupError(Exception):
@@ -33,33 +51,96 @@ class NotADatabase(BackupError):
     """DBのファイルが壊れているか、通常のファイルではない。復元は続けられる。"""
 
 
+def _connect(database: Path | str, *, uri: bool = False) -> sqlite3.Connection:
+    db = sqlite3.connect(database, uri=uri)
+    deadline = time.monotonic() + QUERY_SECONDS
+    db.set_progress_handler(lambda: time.monotonic() > deadline, PROGRESS_STEPS)
+    return db
+
+
+def _check_tables(db: sqlite3.Connection) -> None:
+    """ビューに置き換えられていると、問い合わせが終わらないことがある。
+
+    SQLiteは、typeとnameの大文字小文字を区別せず、バイナリの値やNULより後ろがある値でも読み込む。
+    """
+    rows = db.execute("SELECT type, CAST(name AS TEXT) FROM sqlite_master")
+    names = {str(name).split("\0")[0].lower() for kind, name in rows if kind != "table"}
+    replaced = sorted(QUERIED_TABLES & names)
+    if replaced:
+        raise BackupError(f"DBのテーブルがビューに置き換えられています: {', '.join(replaced)}")
+
+
+def check_schema(path: Path) -> None:
+    """アプリが作っていないトリガーやビューは、ログインの削除や失効を取り消せるため、中止する。"""
+    try:
+        with closing(_connect(f"file:{path}?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+    except sqlite3.Error as error:
+        raise BackupError(f"DBを調べられません: {path}（{reason(error)}）") from error
+    # SQLiteはtypeを大文字小文字の区別なく読むため、除くものではなく認めるものを指定する
+    extra = [
+        "".join(c if c.isprintable() else "?" for c in str(name))
+        for kind, name, sql in rows
+        if not (kind in ("table", "index") or (kind == "trigger" and sql in AUDIT_TRIGGERS))
+    ]
+    if extra:
+        raise BackupError(
+            f"DBに、アプリが作っていないトリガーかビューがあります（{', '.join(sorted(extra))}）。"
+            "DBが書き換えられたおそれがあります（運用手順書の5章）"
+        )
+
+
 def check_database(path: Path) -> None:
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+    with closing(_connect(f"file:{path}?mode=ro", uri=True)) as db:
         result = db.execute("PRAGMA integrity_check").fetchone()[0]
         broken = db.execute("PRAGMA foreign_key_check").fetchone()
     if result != "ok" or broken is not None:
         raise BackupError(f"DBの整合性検査に失敗しました: {path}")
 
 
-def _stored_files(path: Path) -> list[tuple[str, int]]:
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
-        files = list(db.execute("SELECT storage_name, size FROM files"))
-    for name, size in files:
+def _stored_files(path: Path) -> list[tuple[str, int, str | None]]:
+    """添付ファイルの保存名、大きさ、内容のSHA-256。"""
+    with closing(_connect(f"file:{path}?mode=ro", uri=True)) as db:
+        _check_tables(db)
+        # 更新前の形式のDBには、sha256の列がない
+        columns = {row[1] for row in db.execute("PRAGMA table_info(files)")}
+        query = (
+            "SELECT storage_name, size, sha256 FROM files"
+            if "sha256" in columns
+            else "SELECT storage_name, size, NULL FROM files"
+        )
+        files = list(db.execute(query))
+    for name, size, digest in files:
         # apiが乗っ取られてDBを書き換えられても、「../」などで以前のバックアップを上書きさせない
         if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
-            raise BackupError(f"DBにある添付ファイルの保存名が正しくありません: {name!r}")
+            raise BackupError("DBにある添付ファイルの保存名が正しくありません")
         # 負の値があると、空き容量の確認で必要量が少なく計算される
         if not isinstance(size, int) or size < 0:
             raise BackupError(f"DBにある添付ファイルの大きさが正しくありません: {name}")
+        # 列がなかったころに保存したファイルは、値がない
+        if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", str(digest)):
+            raise BackupError(f"DBにある添付ファイルのハッシュが正しくありません: {name}")
     return files
 
 
-def _check_files(db_path: Path, directory: Path) -> int:
+def _sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _changed(name: str) -> BackupError:
+    return BackupError(f"添付ファイルの内容が、登録したときと異なります: {name}")
+
+
+def _check_files(db_path: Path, directory: Path, *, contents: bool) -> int:
+    """contentsがFalseなら、大きさだけを調べる。"""
     files = _stored_files(db_path)
-    for name, size in files:
+    for name, size, digest in files:
         path = directory / name
         if not path.is_file() or path.stat().st_size != size:
             raise BackupError(f"添付ファイルが欠けているか、大きさが一致しません: {name}")
+        if contents and digest is not None and _sha256(path) != digest:
+            raise _changed(name)
     return len(files)
 
 
@@ -84,7 +165,7 @@ def _check_space(settings: Settings) -> None:
     wal = settings.db_path.with_name(f"{settings.db_path.name}-wal")
     needed = settings.min_free_bytes + settings.db_path.stat().st_size
     needed += wal.stat().st_size if wal.exists() else 0
-    needed += sum(size for _, size in _stored_files(settings.db_path))
+    needed += sum(size for _, size, _ in _stored_files(settings.db_path))
     free = shutil.disk_usage(settings.backup_dir).free
     if free < needed:
         raise BackupError(
@@ -119,7 +200,7 @@ def backup(settings: Settings, now: datetime) -> Path:
                 raise
             _rotate(settings)
     except (OSError, sqlite3.Error) as error:
-        raise BackupError(f"バックアップに失敗しました: {error}") from error
+        raise BackupError(f"バックアップに失敗しました: {reason(error)}") from error
     return destination
 
 
@@ -133,20 +214,26 @@ def _copy(settings: Settings, working: Path, now: datetime) -> None:
         source.backup(target)
         target.execute("PRAGMA journal_mode=DELETE")
     missing = 0
-    for name, size in _stored_files(copy):
+    for name, size, digest in _stored_files(copy):
         try:
-            _copy_file(settings.files_dir, name, size, working / "files" / name)
+            _copy_file(settings.files_dir, name, size, digest, working / "files" / name)
         except FileNotFoundError:
             # DBを写したあとに投稿が削除された場合。バックアップ側からも登録を消す
             missing += 1
-            with closing(sqlite3.connect(copy)) as target, target:
+            with closing(_connect(copy)) as target, target:
                 _keep_removed_record(settings.db_path, target, name)
                 target.execute("DELETE FROM files WHERE storage_name = ?", (name,))
     check_database(copy)
-    count = _check_files(copy, working / "files")
-    (working / "manifest.json").write_text(
-        json.dumps({"created_at": now.isoformat(), "files": count, "deleted_meanwhile": missing})
-    )
+    # 内容は写すときに調べた
+    count = _check_files(copy, working / "files", contents=False)
+    manifest = {
+        "created_at": now.isoformat(),
+        "files": count,
+        "deleted_meanwhile": missing,
+        # 保管先でのDBの書き換えを、復元のときに調べる
+        "db_sha256": _sha256(copy),
+    }
+    (working / "manifest.json").write_text(json.dumps(manifest))
 
 
 def _keep_removed_record(db_path: Path, copy: sqlite3.Connection, storage_name: str) -> None:
@@ -157,7 +244,8 @@ def _keep_removed_record(db_path: Path, copy: sqlite3.Connection, storage_name: 
     file_id = copy.execute(
         "SELECT id FROM files WHERE storage_name = ?", (storage_name,)
     ).fetchone()
-    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as source:
+    with closing(_connect(f"file:{db_path}?mode=ro", uri=True)) as source:
+        _check_tables(source)
         row = source.execute(
             "SELECT id, message_id, name, size, removed_at FROM removed_files WHERE id = ?", file_id
         ).fetchone()
@@ -170,7 +258,7 @@ def _keep_removed_record(db_path: Path, copy: sqlite3.Connection, storage_name: 
         )
 
 
-def _copy_file(directory: Path, name: str, size: int, target: Path) -> None:
+def _copy_file(directory: Path, name: str, size: int, digest: str | None, target: Path) -> None:
     """稼働中のapiが途中でリンクなどに差し替えても影響を受けないよう、開いたものを調べて写す。"""
     parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -184,9 +272,13 @@ def _copy_file(directory: Path, name: str, size: int, target: Path) -> None:
         if not stat.S_ISREG(status.st_mode) or status.st_size != size:
             raise BackupError(f"添付ファイルが壊れているか、大きさが一致しません: {name}")
         # 空き容量の確認で使った大きさを超えて書き込まない。短くなった場合は_check_filesで失敗する
+        hashed = hashlib.sha256()
         while size > 0 and (chunk := source.read(min(MB, size))):
             copied.write(chunk)
+            hashed.update(chunk)
             size -= len(chunk)
+        if size == 0 and digest is not None and hashed.hexdigest() != digest:
+            raise _changed(name)
 
 
 def list_backups(settings: Settings) -> list[Path]:
@@ -214,15 +306,17 @@ def restore(settings: Settings, name: str, now: datetime) -> list[str]:
         with _lock(settings.backup_dir, create=False):
             return _restore(settings, name, now)
     except (OSError, sqlite3.Error) as error:
-        raise BackupError(f"復元に失敗しました: {error}") from error
+        raise BackupError(f"復元に失敗しました: {reason(error)}") from error
 
 
 def _restore(settings: Settings, name: str, now: datetime) -> list[str]:
     source = settings.backup_dir / name
     if source not in list_backups(settings):
         raise BackupError(f"バックアップが見つかりません: {name}")
+    _check_manifest(source)
     check_database(source / DB_NAME)
-    _check_files(source / DB_NAME, source / "files")
+    check_schema(source / DB_NAME)
+    _check_files(source / DB_NAME, source / "files", contents=True)
     with suppress(NotADatabase):
         refuse_while_running(settings)
 
@@ -264,6 +358,17 @@ def _restore(settings: Settings, name: str, now: datetime) -> list[str]:
     return differences
 
 
+def _check_manifest(source: Path) -> None:
+    try:
+        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+        # 以前のバージョンで取得したバックアップには、DBのハッシュがない
+        expected = manifest.get("db_sha256")
+    except (ValueError, AttributeError) as error:
+        raise BackupError(f"manifest.jsonが壊れています: {source.name}") from error
+    if expected is not None and _sha256(source / DB_NAME) != expected:
+        raise BackupError(f"DBの内容が、バックアップを取得したときと異なります: {source.name}")
+
+
 def _remove(path: Path) -> None:
     """リンクの場合は、リンク先ではなくリンクだけを削除する。"""
     if path.is_dir() and not path.is_symlink():
@@ -290,7 +395,7 @@ def _prepare(current: Path, incoming: Path, name: str, now: datetime) -> list[st
     """復元するDBのログインとトークンを無効にし、復元したことを記録する。"""
     differences, last_ids = _compare(current, incoming)
     stamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")
-    with closing(sqlite3.connect(incoming)) as db, db:
+    with closing(_connect(incoming)) as db, db:
         db.execute("DELETE FROM sessions")
         # 配布済みのトークンは使用済みかどうかが分からなくなるため、すべて失効させる
         db.execute("UPDATE token_batches SET revoked_at = ? WHERE revoked_at IS NULL", (stamp,))
@@ -308,6 +413,7 @@ def _prepare(current: Path, incoming: Path, name: str, now: datetime) -> list[st
                 json.dumps({"changed_users": len(differences)}),
             ),
         )
+        check_logged_out(db)
     # 書き換えられたDBの職員番号に含まれる制御文字で、端末の表示を偽装させない
     return ["".join(c if c.isprintable() else "?" for c in line) for line in differences]
 
@@ -316,17 +422,30 @@ USER_COLUMNS = "SELECT id, login_id, status, is_admin, password_hash, totp_secre
 ACTIVE_MEMBERS = "SELECT channel_id, user_id, visible_from FROM memberships WHERE left_at IS NULL"
 
 
+def check_logged_out(db: sqlite3.Connection) -> None:
+    """削除と失効が、実際に反映されたことを確認する。"""
+    left = db.execute(
+        "SELECT EXISTS (SELECT 1 FROM sessions)"
+        " OR EXISTS (SELECT 1 FROM token_batches WHERE revoked_at IS NULL)"
+    ).fetchone()[0]
+    if left:
+        raise BackupError(
+            "ログインか登録用トークンが残っています。DBが書き換えられたおそれがあります"
+        )
+
+
 def _compare(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
     """復元で状態、管理者権限、認証情報、参加チャンネルが変わるユーザを調べる。"""
     if _is_regular(current):
         # 壊れたDBや、想定外の型の値が入ったDBでも、復元は続ける
-        with suppress(sqlite3.DatabaseError, TypeError, ValueError):
+        with suppress(sqlite3.DatabaseError, TypeError, ValueError, BackupError):
             return _differences(current, incoming)
     return ["現在のDBを読めないため、復元で変わるユーザを調べられませんでした"], {}
 
 
 def _differences(current: Path, incoming: Path) -> tuple[list[str], dict[str, int]]:
-    with closing(sqlite3.connect(current)) as db:
+    with closing(_connect(current)) as db:
+        _check_tables(db)
         now_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
         now_members = {row[:2]: row[2] for row in db.execute(ACTIVE_MEMBERS)}
         last_ids = {
@@ -334,7 +453,7 @@ def _differences(current: Path, incoming: Path) -> tuple[list[str], dict[str, in
             for table, last_id in db.execute("SELECT name, seq FROM sqlite_sequence")
             if isinstance(last_id, int) and last_id <= MAX_LAST_ID
         }
-    with closing(sqlite3.connect(incoming)) as db:
+    with closing(_connect(incoming)) as db:
         old_users = {row[0]: row for row in db.execute(USER_COLUMNS)}
         old_members = {row[:2]: row[2] for row in db.execute(ACTIVE_MEMBERS)}
     # 退出したチャンネルに戻る場合と、再参加前のメッセージがまた見える場合を数える
@@ -379,4 +498,4 @@ def refuse_while_running(settings: Settings) -> None:
         # 拡張コードの下位8ビットが、エラーの種類を表す
         if error.sqlite_errorcode & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             raise BackupError("APIが動いています。停止してからやり直してください") from error
-        raise NotADatabase(f"DBが壊れているため開けません: {error}") from error
+        raise NotADatabase(f"DBが壊れているため開けません: {reason(error)}") from error

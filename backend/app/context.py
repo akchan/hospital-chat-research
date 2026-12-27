@@ -28,12 +28,16 @@ class Context:
     inspector: Inspector
     login_throttle: FailureThrottle
     reauth_throttle: FailureThrottle
+    reauth_daily_throttle: FailureThrottle
     token_throttle: FailureThrottle
     password_checks: FailureThrottle
+    password_change_throttle: FailureThrottle
+    registration_conflicts: FailureThrottle
     downloads: RateCounter
     previews: RateCounter
     new_channels: Quota
     invitations: Quota
+    channel_changes: Quota
     uploads: UploadGate
     partial_reads: RecentlySeen
     views: ViewBuffer

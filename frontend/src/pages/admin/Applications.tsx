@@ -13,13 +13,11 @@ export function Applications() {
   const [deciding, setDeciding] = useState<"approve" | "reject" | null>(null);
   const list = useQuery({
     queryKey: ["admin", "users", "pending", department, page],
-    queryFn: () => {
-      const params = new URLSearchParams({ status: "pending", department, page: String(page) });
-      return api<UserList>("GET", `/admin/users?${params}`);
-    },
+    queryFn: () => api<UserList>("POST", "/admin/users", { status: "pending", department, page }),
   });
   const users = list.data?.users ?? [];
   const ids = selected.filter((id) => users.some((user) => user.id === id));
+  const targets = users.filter((user) => ids.includes(user.id));
   const decide = useMutation({
     mutationFn: (approve: boolean) =>
       api("POST", "/admin/applications/decide", { user_ids: ids, approve }),
@@ -131,6 +129,17 @@ export function Applications() {
               ? "職員番号、氏名、所属が職員名簿と一致していることを確認してください。"
               : "却下した人は、新しいトークンを使って同じ職員番号で申請し直せます。"}
           </p>
+          <ul
+            aria-label="対象者"
+            className="max-h-60 divide-y overflow-y-auto rounded-md border px-3"
+          >
+            {targets.map((user) => (
+              <li key={user.id} className="py-1.5 break-words">
+                <span className="mr-2 font-mono">{user.login_id}</span>
+                {user.display_name}（{user.department}）
+              </li>
+            ))}
+          </ul>
         </ConfirmDialog>
       )}
     </div>

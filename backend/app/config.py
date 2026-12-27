@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
+from app.logsafe import ConfigError
+
 
 def _bool(name: str, default: bool) -> bool:
     value = os.environ.get(name, "").strip().lower()
@@ -16,13 +18,16 @@ def _bool(name: str, default: bool) -> bool:
         return True
     if value in {"0", "false", "no", "off"}:
         return False
-    raise ValueError(f"{name} には true か false を指定してください")
+    raise ConfigError(f"{name} には true か false を指定してください")
 
 
 def _int(name: str, default: int, minimum: int = 1) -> int:
-    value = int(os.environ.get(name, "").strip() or default)
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError as error:
+        raise ConfigError(f"{name} には整数を指定してください") from error
     if value < minimum:
-        raise ValueError(f"{name} には {minimum} 以上を指定してください")
+        raise ConfigError(f"{name} には {minimum} 以上を指定してください")
     return value
 
 
@@ -36,6 +41,8 @@ class Settings:
     # 動作確認用。0なら作らない
     test_users: int = 0
     cookie_secure: bool = False
+    # 施設名など、数字や記号を足しただけのパスワードを拒否する語
+    password_deny_words: tuple[str, ...] = ()
 
     session_idle: timedelta = timedelta(hours=12)
     session_max: timedelta = timedelta(days=7)
@@ -60,6 +67,8 @@ class Settings:
     bulk_download_window: timedelta = timedelta(minutes=10)
     channels_per_hour: int = 30
     invitations_per_hour: int = 2000
+    # リアクションと名前の変更を合わせた回数
+    channel_changes_per_minute: int = 60
 
     clamav_host: str = "clamav"
     clamav_port: int = 3310
@@ -82,7 +91,7 @@ class Settings:
         object.__setattr__(self, "tmp_dir", self.data_dir / "files" / "tmp")
         object.__setattr__(self, "key_path", self.key_dir / "totp.key")
         if self.syslog_protocol not in {"tls", "tcp", "udp"}:
-            raise ValueError("SYSLOG_PROTOCOL には tls、tcp、udp のいずれかを指定してください")
+            raise ConfigError("SYSLOG_PROTOCOL には tls、tcp、udp のいずれかを指定してください")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -94,6 +103,11 @@ class Settings:
             totp_required=_bool("TOTP_REQUIRED", True),
             test_users=_int("TEST_USERS", 0, minimum=0),
             cookie_secure=_bool("COOKIE_SECURE", False),
+            password_deny_words=tuple(
+                word.strip()
+                for word in os.environ.get("PASSWORD_DENY_WORDS", "").split(",")
+                if word.strip()
+            ),
             ip_failure_limit=_int("IP_FAILURE_LIMIT", 50),
             token_ttl=timedelta(days=_int("REGISTRATION_TOKEN_DAYS", 14)),
             min_free_bytes=_int("MIN_FREE_MB", 5 * 1024, minimum=0) * 1024 * 1024,

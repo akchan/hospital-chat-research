@@ -5,16 +5,21 @@ import io
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from conftest import ADMIN, MEMBER, PASSWORD, Browser, World
+from sqlalchemy import select
 
-from app import verification
+from app import audit, deps, verification
 from app.context import Context
 from app.deps import Auth
-from app.models import User
+from app.models import AuditLog, TokenBatch, User
+from app.routers import admin as admin_router
 
-READS = ["users", "users.csv", "token-batches", "audit", "audit.csv", "users/1/channel-count"]
+READS = ["token-batches", "users/1/channel-count"]
+# 検索と絞り込みは、条件をURLに残さないようPOSTで受け付ける
+SEARCHES = ["users", "users.csv", "audit", "audit.csv"]
 WRITES = [
     ("POST", "token-batches", {"count": 1, "credential": "x"}),
     ("POST", "token-batches/1/revoke", None),
@@ -34,6 +39,7 @@ WRITES = [
 def test_every_admin_route_rejects_members(world: World, admin: Browser) -> None:
     member = world.member(admin, MEMBER)
     calls = [("GET", path, None) for path in READS] + WRITES
+    calls += [("POST", path, {}) for path in SEARCHES]
     for method, path, body in calls:
         assert member.request(method, f"/api/admin/{path}", json=body).status_code == 403, path
         anonymous = world.browser().request(method, f"/api/admin/{path}", json=body)
@@ -43,7 +49,7 @@ def test_every_admin_route_rejects_members(world: World, admin: Browser) -> None
 def test_admin_route_list_is_complete(world: World) -> None:
     from app.routers.admin import router
 
-    assert len(router.routes) == len(READS) + len(WRITES)
+    assert len(router.routes) == len(READS) + len(SEARCHES) + len(WRITES)
 
 
 def test_suspend_ends_sessions_and_resume_allows_login(world: World, admin: Browser) -> None:
@@ -67,7 +73,7 @@ def test_last_admin_is_protected(world: World, admin: Browser) -> None:
     )
     response = admin.post(f"{url}/admin", json={**demote, **world.reauth(admin)})
     assert response.status_code == 200
-    assert admin.get("/api/admin/users").status_code == 403
+    assert admin.post("/api/admin/users", json={}).status_code == 403
 
 
 SENSITIVE = [
@@ -92,7 +98,7 @@ def test_sensitive_changes_need_a_fresh_code(
         response = admin.post(url, json={**body, "credential": credential})
         assert response.status_code == 400
         assert "次のコード" in response.json()["detail"]
-    failures = admin.get("/api/admin/audit", params={"action": "reauth.failed"}).json()["entries"]
+    failures = admin.post("/api/admin/audit", json={"action": "reauth.failed"}).json()["entries"]
     assert [e["actor"] for e in failures] == [admin.user_id] * 3
     assert world.actions().count(action) == done
     proof = world.reauth(admin)
@@ -229,7 +235,7 @@ def test_filter_applications_by_department(world: World, admin: Browser) -> None
     world.register(admin, "a001", department="薬剤部")
     world.register(admin, "a002", department="放射線部")
     params = {"status": "pending", "department": "薬剤部"}
-    result = admin.get("/api/admin/users", params=params).json()
+    result = admin.post("/api/admin/users", json=params).json()
     assert [u["login_id"] for u in result["users"]] == ["a001"]
     assert result["departments"] == ["放射線部", "薬剤部"]
 
@@ -240,14 +246,14 @@ def test_inactive_filter(world: World, admin: Browser) -> None:
     fresh = world.browser()
     world.login(fresh, ADMIN)
     fresh.post("/api/auth/totp", json={"code": world.code(admin.secret)})
-    result = fresh.get("/api/admin/users", params={"inactive": 1}).json()
+    result = fresh.post("/api/admin/users", json={"inactive": 1}).json()
     assert [u["login_id"] for u in result["users"]] == [MEMBER]
 
 
 @pytest.mark.parametrize("name", ["=1+1", "＝1+1", "@SUM(A1)", "－1", "+1"])
 def test_csv_is_safe_for_spreadsheets(world: World, admin: Browser, name: str) -> None:
     world.register(admin, MEMBER, display_name=name)
-    response = admin.get("/api/admin/users.csv", params={"status": "pending"})
+    response = admin.post("/api/admin/users.csv", json={"status": "pending"})
     assert response.content.startswith(b"\xef\xbb\xbf")
     rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
     assert rows[1][1] == f"'{name}"
@@ -258,7 +264,9 @@ def test_token_is_never_shown_again(world: World, admin: Browser) -> None:
     assert len(set(issued["tokens"])) == 3
     listing = admin.get("/api/admin/token-batches")
     assert all(token not in listing.text for token in issued["tokens"])
-    assert all(token not in admin.get("/api/admin/audit").text for token in issued["tokens"])
+    assert all(
+        token not in admin.post("/api/admin/audit", json={}).text for token in issued["tokens"]
+    )
 
 
 @pytest.mark.parametrize("statement", ["UPDATE audit_logs SET ip = 'x'", "DELETE FROM audit_logs"])
@@ -274,9 +282,211 @@ def test_audit_filters(world: World, admin: Browser) -> None:
     admin.post(
         f"/api/admin/users/{member.user_id}/admin", json={"is_admin": True, **world.reauth(admin)}
     )
-    result = admin.get("/api/admin/audit", params={"attention": 1}).json()
+    result = admin.post("/api/admin/audit", json={"attention": 1}).json()
     assert [e["action"] for e in result["entries"]] == ["admin.granted"]
     assert result["actions"] == sorted(set(world.actions()) - {"audit.viewed"})
-    by_actor = admin.get("/api/admin/audit", params={"actor": MEMBER}).json()["entries"]
+    by_actor = admin.post("/api/admin/audit", json={"actor": MEMBER}).json()["entries"]
     assert {e["actor"] for e in by_actor} == {member.user_id}
-    assert admin.get("/api/admin/audit", params={"since": "2026-12-25"}).status_code == 400
+    assert admin.post("/api/admin/audit", json={"since": "2026-12-25"}).status_code == 400
+
+
+def second_admin(world: World, admin: Browser, login_id: str = MEMBER) -> Browser:
+    """管理者権限を付与し、ログインし直した2人目の管理者。"""
+    browser = world.member(admin, login_id)
+    response = admin.post(
+        f"/api/admin/users/{browser.user_id}/admin", json={"is_admin": True, **world.reauth(admin)}
+    )
+    assert response.status_code == 200, response.text
+    assert world.login(browser, login_id) == "totp"
+    code = {"code": world.code(browser.secret)}
+    assert browser.post("/api/auth/totp", json=code).json() == {"step": "ready"}
+    return browser
+
+
+# 本人確認を求めない操作。{self}は操作者、{other}は別の利用者、{pending}は申請中の利用者
+UNCONFIRMED = [
+    ("POST", "users/{self}/resume", None),
+    ("POST", "users/{other}/suspend", None),
+    ("PATCH", "users/{other}", {"display_name": "x", "department": "x"}),
+    ("POST", "users/{other}/unlock", None),
+    ("POST", "users/{other}/logout-all", None),
+    ("POST", "users/{other}/leave-all", None),
+    ("POST", "applications/decide", {"user_ids": ["{pending}"], "approve": True}),
+    ("POST", "token-batches/{batch}/revoke", None),
+]
+
+
+@pytest.mark.parametrize(("change", "status"), [("suspend", 401), ("demote", 403)])
+@pytest.mark.parametrize(("method", "path", "body"), UNCONFIRMED)
+def test_operator_is_checked_again_before_writing(
+    world: World,
+    admin: Browser,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+    change: str,
+    status: int,
+) -> None:
+    """認証の後、書き込みの前に停止や権限の解除が行われたら、操作しない。"""
+    operator = second_admin(world, admin)
+    other = world.member(admin, "n0002")
+    world.channel(admin, other)
+    batch = admin.post("/api/admin/token-batches", json={"count": 1, **world.reauth(admin)}).json()
+    assert world.register(admin, "n0003", token=batch["tokens"][0]).status_code == 201
+    ids = {"self": operator.user_id, "other": other.user_id, "batch": batch["id"]}
+    pending = world.pending_id("n0003")
+    if body and "user_ids" in body:
+        body = {**body, "user_ids": [pending]}
+    original = deps.find_session
+    before: list[str] = []
+
+    def interrupt(*args: Any) -> Any:
+        monkeypatch.undo()
+        found = original(*args)
+        if change == "suspend":
+            url = f"/api/admin/users/{operator.user_id}/suspend"
+            response = admin.post(url, json=world.reauth(admin))
+            assert response.status_code == 200
+        else:
+            url = f"/api/admin/users/{operator.user_id}/admin"
+            response = admin.post(url, json={"is_admin": False, **world.reauth(admin)})
+            assert response.status_code == 200
+        before.extend(world.actions())
+        return found
+
+    monkeypatch.setattr(deps, "find_session", interrupt)
+    response = operator.request(method, f"/api/admin/{path.format(**ids)}", json=body)
+    assert response.status_code == status
+    assert world.actions() == before
+    with world.ctx.db.read() as db:
+        expected = "suspended" if change == "suspend" else "approved"
+        assert db.get_one(User, operator.user_id).status == expected
+        assert db.get_one(User, other.user_id).status == "approved"
+        assert db.get_one(User, pending).status == "pending"
+        assert db.get_one(TokenBatch, batch["id"]).revoked_at is None
+
+
+def test_only_suspended_users_can_be_resumed(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    response = admin.post(f"/api/admin/users/{member.user_id}/resume")
+    assert response.status_code == 409
+    assert "user.resumed" not in world.actions()
+
+
+def test_suspension_removes_admin_rights(world: World, admin: Browser) -> None:
+    operator = second_admin(world, admin)
+    url = f"/api/admin/users/{operator.user_id}"
+    assert admin.post(f"{url}/suspend", json=world.reauth(admin)).status_code == 200
+    assert admin.post(f"{url}/resume").status_code == 200
+    with world.ctx.db.read() as db:
+        assert db.get_one(User, operator.user_id).is_admin is False
+    browser = world.browser()
+    world.login(browser, MEMBER)
+    browser.post("/api/auth/totp", json={"code": world.code(operator.secret)})
+    assert browser.post("/api/admin/users", json={}).status_code == 403
+
+
+def test_suspending_an_admin_needs_the_operators_code(world: World, admin: Browser) -> None:
+    operator = second_admin(world, admin)
+    url = f"/api/admin/users/{operator.user_id}/suspend"
+    for body, detail in [(None, "本人確認が必要"), ({"credential": "000000x"}, "コード")]:
+        response = admin.post(url, json=body)
+        assert response.status_code == 400
+        assert detail in response.json()["detail"]
+    assert "user.suspended" not in world.actions()
+    with world.ctx.db.read() as db:
+        user = db.get_one(User, operator.user_id)
+        assert (user.status, user.is_admin) == ("approved", True)
+
+    assert admin.post(url, json=world.reauth(admin)).status_code == 200
+    member = world.member(admin, "n0002")
+    assert admin.post(f"/api/admin/users/{member.user_id}/suspend").status_code == 200
+    with world.ctx.db.read() as db:
+        query = select(AuditLog).where(AuditLog.action == "user.suspended").order_by(AuditLog.id)
+        removed, plain = db.scalars(query)
+        assert (removed.detail, plain.detail) == ({"admin_removed": True}, {})
+        assert audit.for_log(audit.as_dict(removed))["detail"] == {"admin_removed": True}
+
+
+def test_resume_removes_rights_left_by_earlier_suspension(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    with world.ctx.db.write() as db:
+        user = db.get_one(User, member.user_id)
+        user.status, user.is_admin = "suspended", True
+    assert admin.post(f"/api/admin/users/{member.user_id}/resume").status_code == 200
+    with world.ctx.db.read() as db:
+        assert db.get_one(User, member.user_id).is_admin is False
+
+
+def test_granting_admin_ends_existing_sessions(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    url = f"/api/admin/users/{member.user_id}/admin"
+    grant = {"is_admin": True}
+    assert admin.post(url, json={**grant, **world.reauth(admin)}).status_code == 200
+    assert member.get("/api/me").status_code == 401
+    assert world.login(member, MEMBER) == "totp"
+    member.post("/api/auth/totp", json={"code": world.code(member.secret)})
+    # すでに管理者の人への付与では、終了しない
+    assert admin.post(url, json={**grant, **world.reauth(admin)}).status_code == 200
+    assert member.post("/api/admin/users", json={}).status_code == 200
+
+
+def test_profile_change_records_old_and_new_values(world: World, admin: Browser) -> None:
+    member = world.member(admin, MEMBER)
+    url = f"/api/admin/users/{member.user_id}"
+    admin.patch(url, json={"display_name": "院長 山田", "department": "院長室"})
+    params = {"action": "user.profile_changed"}
+    entry = admin.post("/api/admin/audit", json=params).json()["entries"][0]
+    assert entry["detail"] == {
+        "before": {"display_name": f"職員{MEMBER}", "department": "看護部"},
+        "after": {"display_name": "院長 山田", "department": "院長室"},
+    }
+
+
+def test_audit_export_is_refused_rather_than_truncated(
+    world: World, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(admin_router, "CSV_LIMIT", 3)
+    response = admin.post("/api/admin/audit.csv", json={})
+    assert response.status_code == 400
+    assert "期間を絞ってください" in response.json()["detail"]
+    assert "audit.exported" not in world.actions()
+    world.clock.advance(minutes=1)
+    since = world.clock.now().isoformat()
+    admin.post("/api/admin/token-batches", json={"count": 1, **world.reauth(admin)})
+    response = admin.post("/api/admin/audit.csv", json={"since": since})
+    assert response.status_code == 200
+    params = {"action": "audit.exported"}
+    entry = admin.post("/api/admin/audit", json=params).json()["entries"][0]
+    assert entry["detail"] == {"count": 1, "filters": {"since": since}}
+
+
+def test_many_slow_guesses_end_the_session(world: World, admin: Browser) -> None:
+    wrong = {"count": 1, "credential": "000000"}
+    for n in range(30):
+        # 15分ごとの上限には達しない間隔で試す
+        if n and n % 9 == 0:
+            world.clock.advance(minutes=15)
+        assert admin.get("/api/me").status_code == 200
+        assert admin.post("/api/admin/token-batches", json=wrong).status_code == 400
+    assert admin.get("/api/me").status_code == 401
+    with world.ctx.db.read() as db:
+        entry = db.scalars(select(AuditLog).where(AuditLog.action == "reauth.blocked")).one()
+    assert entry.detail == {"sessions_ended": True}
+    assert entry.attention is True
+
+
+def test_guesses_on_other_days_are_not_added_up(world: World, admin: Browser) -> None:
+    wrong = {"count": 1, "credential": "000000"}
+    for n in range(27):
+        if n and n % 9 == 0:
+            world.clock.advance(minutes=15)
+        assert admin.post("/api/admin/token-batches", json=wrong).status_code == 400
+    world.clock.advance(days=1)
+    later = world.browser()
+    world.login(later, ADMIN)
+    later.post("/api/auth/totp", json={"code": world.code(admin.secret)})
+    for _ in range(9):
+        assert later.post("/api/admin/token-batches", json=wrong).status_code == 400
+    assert later.get("/api/me").status_code == 200

@@ -1,6 +1,6 @@
 import { Download, FileText, TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { Badge, buttonVariants, ConfirmDialog, Dialog } from "./ui";
+import { Badge, Button, buttonVariants, ConfirmDialog, Dialog } from "./ui";
 import type { Attachment } from "@/lib/api";
 import { formatSize } from "@/lib/utils";
 
@@ -28,6 +28,22 @@ function save(file: Attachment) {
   link.click();
 }
 
+/** 長い名前は中央を省略し、末尾の拡張子が必ず見えるようにする。 */
+function FileName({ name }: { name: string }) {
+  const characters = [...name];
+  const dot = characters.lastIndexOf(".");
+  const extension = dot < 0 ? 0 : characters.length - dot;
+  const split = Math.max(0, characters.length - Math.min(Math.max(extension + 4, 8), 20));
+  return (
+    <span className="flex min-w-0" title={name}>
+      <span className="overflow-hidden text-ellipsis whitespace-pre">
+        {characters.slice(0, split).join("")}
+      </span>
+      <span className="shrink-0 whitespace-pre">{characters.slice(split).join("")}</span>
+    </span>
+  );
+}
+
 export function FileList({ files }: { files: Attachment[] }) {
   const [enlarged, setEnlarged] = useState<Attachment | null>(null);
   const [warned, setWarned] = useState<Attachment | null>(null);
@@ -43,9 +59,7 @@ export function FileList({ files }: { files: Attachment[] }) {
         >
           <FileText className="size-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1">
-            <span className="block truncate" title={file.name}>
-              {file.name}
-            </span>
+            <FileName name={file.name} />
             <span className="block text-xs">
               {formatSize(file.size)}・保存容量の上限を超えたため削除されました
             </span>
@@ -81,9 +95,7 @@ export function FileList({ files }: { files: Attachment[] }) {
           <div className="flex items-center gap-2 text-sm">
             <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             <span className="min-w-0 flex-1">
-              <span className="block truncate" title={file.name}>
-                {file.name}
-              </span>
+              <FileName name={file.name} />
               <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 {formatSize(file.size)}
                 {file.warning && (
@@ -94,20 +106,28 @@ export function FileList({ files }: { files: Attachment[] }) {
                 )}
               </span>
             </span>
-            <a
-              href={fileUrl(file)}
-              download={file.name}
-              aria-label={`${file.name}をダウンロード`}
-              title="ダウンロード"
-              className={buttonVariants({ variant: "outline", size: "icon" })}
-              onClick={(event) => {
-                if (!file.warning) return;
-                event.preventDefault();
-                setWarned(file);
-              }}
-            >
-              <Download />
-            </a>
+            {file.warning ? (
+              // リンクにすると、中クリックなどで警告を表示せずに保存できる
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label={`${file.name}をダウンロード`}
+                title="ダウンロード"
+                onClick={() => setWarned(file)}
+              >
+                <Download />
+              </Button>
+            ) : (
+              <a
+                href={fileUrl(file)}
+                download={file.name}
+                aria-label={`${file.name}をダウンロード`}
+                title="ダウンロード"
+                className={buttonVariants({ variant: "outline", size: "icon" })}
+              >
+                <Download />
+              </a>
+            )}
           </div>
         </li>
       ))}

@@ -123,7 +123,7 @@ def test_failed_backup_leaves_nothing(
     channel = world.channel(world.member(admin, MEMBER), admin)
     world.upload(admin, channel, b"content")
 
-    def copy_file(directory: Path, name: str, size: int, target: Path) -> None:
+    def copy_file(directory: Path, name: str, size: int, digest: str | None, target: Path) -> None:
         target.write_bytes(b"cont")
         raise cause
 
@@ -143,10 +143,12 @@ def test_leftovers_are_removed_but_not_a_running_backup(
     (leftover / "files").mkdir(parents=True)
     now, copy_file = world.ctx.now(), backup._copy_file
 
-    def start_another(directory: Path, name: str, size: int, target: Path) -> None:
+    def start_another(
+        directory: Path, name: str, size: int, digest: str | None, target: Path
+    ) -> None:
         with pytest.raises(backup.BackupError, match="実行中"):
             backup.backup(settings, now + timedelta(minutes=1))
-        copy_file(directory, name, size, target)
+        copy_file(directory, name, size, digest, target)
 
     monkeypatch.setattr(backup, "_copy_file", start_another)
     path = backup.backup(settings, now)
@@ -367,10 +369,11 @@ def test_failed_key_replacement_keeps_the_old_key(world: World) -> None:
 def test_recovered_admin_takes_over_channels(world: World) -> None:
     admin = world.admin()
     member, second = world.member(admin, MEMBER), world.member(admin, "n0002")
+    # 権限を付与するとセッションが終わるため、先に作る
+    channel = world.channel(second, member)
     admin.post(
         f"/api/admin/users/{second.user_id}/admin", json={"is_admin": True, **world.reauth(admin)}
     )
-    channel = world.channel(second, member)
     # 停止しても退出しない、前のバージョンで停止した状態
     with world.ctx.db.write() as db:
         ids = [member.user_id, second.user_id]
@@ -416,7 +419,7 @@ def test_seed_and_test_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     assert world.login(tester, "testadmin", found.group(1)) == "totp"
     code = codes[-1].split()[1]
     assert tester.post("/api/auth/totp", json={"code": code}).json() == {"step": "ready"}
-    assert tester.get("/api/admin/users").status_code == 200
+    assert tester.post("/api/admin/users", json={}).status_code == 200
     assert "users.seeded" in world.actions()
     with pytest.raises(SystemExit):
         cli.seed(world.ctx, 12)

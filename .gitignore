@@ -1,5 +1,6 @@
 .DS_Store
 .claude/settings.local.json
+.claude/worktrees/
 .playwright-mcp/
 
 # ビルドと依存関係
@@ -16,6 +17,10 @@ __pycache__/
 
 # 環境ごとの設定と実行時のデータ
 .env
+compose.override.yaml
+# 運用手順書の操作で作る、暗号化の鍵の写しと証跡
+keys-copy/
+evidence/
 *.sqlite3
 *.sqlite3-*
 

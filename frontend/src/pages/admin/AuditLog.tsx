@@ -1,8 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useDeferredValue, useState } from "react";
 import { Cell, Pager, Table } from "./parts";
-import { Alert, Badge, buttonVariants, Input, Select } from "@/components/ui";
-import { api, errorMessage, type AuditEntry } from "@/lib/api";
+import { Alert, Badge, Button, Input, Select } from "@/components/ui";
+import { api, downloadFile, errorMessage, type AuditEntry } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 
 const ACTIONS: Record<string, string> = {
@@ -31,17 +31,21 @@ const ACTIONS: Record<string, string> = {
   "login.failed": "ログインに失敗",
   "login.ip_blocked": "接続元を制限",
   "login.locked": "ログインを制限",
+  "login.password_accepted": "パスワードを確認",
   "login.succeeded": "ログイン",
   "login.unlocked": "ログイン制限を解除",
   logout: "ログアウト",
   "logout.all": "全端末からログアウト",
   "message.deleted": "メッセージを削除",
   "message.posted": "メッセージを投稿",
+  "password.change_blocked": "パスワードの変更を制限",
   "password.changed": "パスワードを変更",
   "password.reset": "パスワードをリセット",
   "registration.approved": "登録を承認",
+  "registration.conflict": "登録済みの職員番号で申請",
   "registration.rejected": "登録を却下",
   "registration.submitted": "登録を申請",
+  "sessions.ended": "全員のログインを解除",
   "reauth.failed": "本人確認に失敗",
   "reauth.blocked": "本人確認を制限",
   "token.issued": "登録用トークンを発行",
@@ -77,19 +81,27 @@ export function AuditLog() {
   const [until, setUntil] = useState("");
   const [page, setPage] = useState(1);
   const deferredActor = useDeferredValue(actor.trim());
-  const filter = new URLSearchParams({ actor: deferredActor, action });
-  if (attention) filter.set("attention", "true");
-  if (since) filter.set("since", dayStart(since));
-  if (until) filter.set("until", dayStart(until, 1));
+  // 絞り込みの条件がURLに残らないよう、本文で送る
+  const filter = {
+    actor: deferredActor,
+    action,
+    attention,
+    since: since ? dayStart(since) : null,
+    until: until ? dayStart(until, 1) : null,
+  };
   const list = useQuery({
-    queryKey: ["admin", "audit", filter.toString(), page],
-    queryFn: () => api<AuditPage>("GET", `/admin/audit?${filter}&page=${page}`),
+    queryKey: ["admin", "audit", filter, page],
+    queryFn: () => api<AuditPage>("POST", "/admin/audit", { ...filter, page }),
     placeholderData: (previous) => previous,
+  });
+  const save = useMutation({
+    mutationFn: () => downloadFile("/admin/audit.csv", "audit.csv", filter),
   });
   const reset = <T,>(set: (value: T) => void) => {
     return (value: T) => {
       set(value);
       setPage(1);
+      save.reset();
     };
   };
   return (
@@ -141,15 +153,12 @@ export function AuditLog() {
           要確認だけ
         </label>
         <span className="flex-1" />
-        <a
-          href={`/api/admin/audit.csv?${filter}`}
-          download="audit.csv"
-          className={buttonVariants({ variant: "outline" })}
-        >
+        <Button variant="outline" disabled={save.isPending} onClick={() => save.mutate()}>
           CSVで保存
-        </a>
+        </Button>
       </div>
       {list.isError && <Alert>{errorMessage(list.error)}</Alert>}
+      {save.isError && <Alert>{errorMessage(save.error)}</Alert>}
       <Table headers={["日時", "操作した人", "操作", "対象", "接続元IP", "詳細"]}>
         {list.data?.entries.map((entry) => (
           <tr key={entry.id}>

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app import audit, security
 from app.context import Context
-from app.deps import Auth, own_session
+from app.deps import Auth, end_sessions, own_session
 from app.models import User
 
 BLOCKED = (
@@ -42,9 +42,11 @@ def reauthenticated(ctx: Context, auth: Auth, credential: str) -> Iterator[Sessi
     操作が失敗したときは操作だけを取り消し、コードは使用済みにする。
     失敗の回数はログインの失敗と分けて数える。職員番号を知る人がログインにわざと失敗しても、
     ログイン済みの管理者の操作は妨げられない。
+    1日の失敗が上限に達したら、その管理者のセッションをすべて終了する。
     """
     by_code = ctx.settings.totp_required
     accepted = False
+    ended = False
     step: int | None = None
     _check_blocked(ctx, auth)
     if not by_code:
@@ -68,13 +70,15 @@ def reauthenticated(ctx: Context, auth: Auth, credential: str) -> Iterator[Sessi
                 user.totp_last_step = step or user.totp_last_step
                 yield db
             else:
-                _record_failure(ctx, db, auth)
+                ended = _record_failure(ctx, db, auth)
     except Exception:
         if step is not None:
             with ctx.db.write() as db:
                 user = db.get_one(User, auth.user_id)
                 user.totp_last_step = max(user.totp_last_step, step)
         raise
+    if ended:
+        ctx.hub.close(user_id=auth.user_id)
     if not accepted:
         raise HTTPException(400, CODE_FAILED if by_code else PASSWORD_FAILED)
 
@@ -84,9 +88,17 @@ def _check_blocked(ctx: Context, auth: Auth) -> None:
         raise HTTPException(429, BLOCKED)
 
 
-def _record_failure(ctx: Context, db: Session, auth: Auth) -> None:
-    actions = ["reauth.failed"]
-    if ctx.reauth_throttle.fail(str(auth.user_id), ctx.now()):
-        actions.append("reauth.blocked")
-    for action in actions:
-        audit.record(db, ctx.now(), action, actor_id=auth.user_id, ip=auth.ip)
+def _record_failure(ctx: Context, db: Session, auth: Auth) -> bool:
+    """失敗を数えて記録する。セッションを終了した場合はTrueを返す。"""
+    key, now = str(auth.user_id), ctx.now()
+    audit.record(db, now, "reauth.failed", actor_id=auth.user_id, ip=auth.ip)
+    blocked = ctx.reauth_throttle.fail(key, now)
+    # 15分ごとの上限より少なく試し続けても、1日の上限で打ち切る
+    ended = ctx.reauth_daily_throttle.fail(key, now)
+    if ended:
+        end_sessions(db, auth.user_id)
+    if blocked or ended:
+        audit.record(
+            db, now, "reauth.blocked", actor_id=auth.user_id, ip=auth.ip, sessions_ended=ended
+        )
+    return ended

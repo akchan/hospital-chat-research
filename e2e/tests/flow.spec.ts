@@ -19,6 +19,7 @@ import {
 } from "./helpers.js";
 
 const FILES = ["photo.png", "photo.jpg", "drawing.svg", "page.html"];
+const WARNED = ["drawing.svg", "page.html"];
 const fixture = (name: string) => path.resolve("fixtures", name);
 
 /** 初回起動から利用停止までを、利用者と同じ順に画面で操作する。 */
@@ -153,16 +154,22 @@ test("初回起動からユーザ停止まで", async ({ browser }) => {
   await test.step("ダウンロード：4つとも、送ったものと同じ内容が保存される", async () => {
     for (const name of FILES) {
       const waiting = bobPage.waitForEvent("download");
-      await bobPage.getByRole("link", { name: `${name}をダウンロード` }).click();
+      // SVGとHTMLは、警告を確認してから保存する
+      if (WARNED.includes(name)) {
+        await bobPage.getByRole("button", { name: `${name}をダウンロード` }).click();
+        await bobPage.getByRole("button", { name: "ダウンロードする" }).click();
+      } else {
+        await bobPage.getByRole("link", { name: `${name}をダウンロード` }).click();
+      }
       const download = await waiting;
       expect(download.suggestedFilename()).toBe(name);
       expect(readFileSync(await download.path())).toEqual(readFileSync(fixture(name)));
     }
     // URLを直接開いても、画面には表示されずダウンロードになる
-    const href = await bobPage
-      .getByRole("link", { name: "page.htmlをダウンロード" })
-      .getAttribute("href");
-    const response = await bobPage.request.get(`${href}?inline=1`);
+    const saved = bobPage.waitForEvent("download");
+    await bobPage.getByRole("button", { name: "page.htmlをダウンロード" }).click();
+    await bobPage.getByRole("button", { name: "ダウンロードする" }).click();
+    const response = await bobPage.request.get(`${(await saved).url()}?inline=1`);
     expect(response.headers()["content-disposition"]).toMatch(/^attachment;/);
     expect(response.headers()["content-type"]).toBe("application/octet-stream");
     expect(response.headers()["x-content-type-options"]).toBe("nosniff");

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Hash, Plus } from "lucide-react";
 import { useState } from "react";
 import { NavLink, useParams } from "react-router";
 import { NewChannelDialog } from "@/components/ChannelDialogs";
@@ -52,6 +52,13 @@ export function ChatPage({ me }: { me: Me }) {
                 {channel.is_new && (
                   <span className="size-2 shrink-0 rounded-full bg-primary" title="新しい招待">
                     <span className="sr-only">新しい招待</span>
+                  </span>
+                )}
+                {/* 名前は自由に付けられるため、氏名を並べた自動の表示と区別する */}
+                {channel.name !== null && (
+                  <span className="shrink-0 text-muted-foreground" title="名前を付けたチャンネル">
+                    <Hash className="size-3.5" aria-hidden />
+                    <span className="sr-only">名前を付けたチャンネル</span>
                   </span>
                 )}
                 <span

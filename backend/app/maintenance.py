@@ -45,13 +45,17 @@ def run_once(ctx: Context) -> None:
     ctx.db.purge_wal()
     ctx.login_throttle.cleanup(now)
     ctx.reauth_throttle.cleanup(now)
+    ctx.reauth_daily_throttle.cleanup(now)
     ctx.token_throttle.cleanup(now)
     ctx.password_checks.cleanup(now)
+    ctx.password_change_throttle.cleanup(now)
+    ctx.registration_conflicts.cleanup(now)
     ctx.downloads.cleanup(now)
     ctx.previews.cleanup(now)
     ctx.partial_reads.cleanup(now)
     ctx.new_channels.cleanup(now)
     ctx.invitations.cleanup(now)
+    ctx.channel_changes.cleanup(now)
 
 
 def remove_unreferenced(ctx: Context) -> None:

@@ -7,9 +7,10 @@ RUN npm run build
 
 FROM nginxinc/nginx-unprivileged:1.31.7-alpine3.24
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
+COPY nginx/start.sh /start.sh
 COPY --from=build /src/dist /usr/share/nginx/html
 EXPOSE 8080
-# 設定ファイルを書き換えるエントリポイントは使わない
-ENTRYPOINT ["nginx", "-g", "daemon off;"]
+# 設定ファイルは書き換えない。ALLOWED_HOSTSから作る部分だけを/tmpに置いて、nginxを起動する
+ENTRYPOINT ["/bin/sh", "/start.sh"]
 HEALTHCHECK --interval=15s --timeout=3s --retries=4 \
     CMD ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/icon.svg"]

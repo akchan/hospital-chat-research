@@ -4,7 +4,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /srv
 COPY backend/requirements-dev.txt .
 RUN pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements-dev.txt
-COPY backend/ ./
+# 配備の設定を調べるテストがあるため、リポジトリと同じ配置にする
+COPY backend/ backend/
+COPY compose.yaml .gitignore ./
+COPY nginx/ nginx/
+COPY clamav/ clamav/
+WORKDIR /srv/backend
 COPY loadtest/run.py loadtest/run.py
 RUN useradd --uid 10001 --create-home app
 USER app

@@ -34,7 +34,7 @@ export function leaveApp() {
 }
 
 type ServerEvent =
-  | { type: "channel" | "posted"; channel_id: number }
+  | { type: "channel" | "posted" | "updated"; channel_id: number }
   | { type: "read"; channel_id: number; counts: Record<string, number> }
   | { type: "resync" }
   | { type: "logout" };
@@ -118,25 +118,41 @@ export function useServerEvents() {
     let flushing: number | undefined;
     const changed = new Set<string>();
     const posted = new Set<number>();
+    const visible = () => document.visibilityState === "visible";
+
+    const flush = () => {
+      flushing = undefined;
+      for (const id of posted) {
+        const covered = [["messages"], ["messages", id]].some((key) =>
+          changed.has(JSON.stringify(key)),
+        );
+        // メッセージを取得すると閲覧の記録になるため、画面が隠れている間は保留する
+        if (!visible()) continue;
+        if (!covered) void appendNew(client, id);
+        posted.delete(id);
+      }
+      for (const key of changed) {
+        const queryKey = JSON.parse(key) as unknown[];
+        if (queryKey[0] === "messages" && !visible()) continue;
+        void client.invalidateQueries({ queryKey });
+        changed.delete(key);
+      }
+    };
+
+    const schedule = () => {
+      flushing ??= window.setTimeout(flush, 200 + Math.random() * 600);
+    };
 
     /** 続けて届いた通知をまとめ、大人数のチャンネルで一斉に取得が起きないようにずらす。 */
     const refresh = (...keys: (string | number)[][]) => {
       for (const key of keys) changed.add(JSON.stringify(key));
-      flushing ??= window.setTimeout(
-        () => {
-          flushing = undefined;
-          for (const key of changed) {
-            void client.invalidateQueries({ queryKey: JSON.parse(key) as unknown[] });
-          }
-          for (const id of posted) {
-            if (!changed.has(JSON.stringify(["messages", id]))) void appendNew(client, id);
-          }
-          changed.clear();
-          posted.clear();
-        },
-        200 + Math.random() * 600,
-      );
+      schedule();
     };
+
+    const resume = () => {
+      if (visible() && (changed.size > 0 || posted.size > 0)) schedule();
+    };
+    document.addEventListener("visibilitychange", resume);
 
     const connect = () => {
       source = new EventSource("/api/events");
@@ -147,8 +163,12 @@ export function useServerEvents() {
           leaveApp();
         } else if (event.type === "read") {
           client.setQueryData(["messages", event.channel_id], updateReadCounts(event.counts));
+        } else if (event.type === "updated") {
+          // リアクションでは一覧も参加者も変わらないため、表示中のメッセージだけを取り直す
+          refresh(["messages", event.channel_id]);
         } else if (event.type === "resync") {
-          void client.invalidateQueries();
+          void client.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "messages" });
+          refresh(["messages"]);
         } else {
           const id = event.channel_id;
           if (event.type === "channel") {
@@ -173,6 +193,7 @@ export function useServerEvents() {
     };
     connect();
     return () => {
+      document.removeEventListener("visibilitychange", resume);
       stopped = true;
       source?.close();
       window.clearTimeout(timer);

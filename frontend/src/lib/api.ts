@@ -19,9 +19,20 @@ async function parse<T>(response: Response): Promise<T> {
   throw new ApiError(response.status, detail);
 }
 
+/** この時間内に操作があった通信だけが、無操作の期限を延ばす。 */
+const ACTIVE_MS = 60_000;
+let operatedAt = -Infinity;
+// scrollは新着に合わせた自動の移動でも起きるため、使わない
+for (const type of ["pointerdown", "keydown", "wheel"]) {
+  window.addEventListener(type, () => (operatedAt = Date.now()), { capture: true, passive: true });
+}
+
 async function send(path: string, init: RequestInit): Promise<Response> {
+  const headers = new Headers(init.headers);
+  // 通知を受けた自動の取得などで、期限が延び続けないようにする
+  if (Date.now() - operatedAt > ACTIVE_MS) headers.set("X-Idle", "1");
   try {
-    return await fetch(`/api${path}`, { ...init, credentials: "same-origin" });
+    return await fetch(`/api${path}`, { ...init, headers, credentials: "same-origin" });
   } catch {
     throw new ApiError(0, "サーバに接続できません。ネットワークを確認してください");
   }
@@ -34,6 +45,26 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return parse<T>(response);
+}
+
+/**
+ * 取得した内容をファイルとして保存する。断られた場合は、理由を画面に出せるようにする。
+ * 絞り込みの条件がダウンロードの履歴に残らないよう、本文で送る。
+ */
+export async function downloadFile(path: string, filename: string, body: object): Promise<void> {
+  const response = await send(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) return parse<undefined>(response);
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  // すぐに取り消すと、保存が始まる前に失敗するブラウザがある
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 export async function uploadFile(channelId: number, file: File): Promise<Attachment> {

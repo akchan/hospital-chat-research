@@ -42,12 +42,15 @@ services:
     <<: *hardening
     build: { context: ., dockerfile: nginx/Dockerfile }
     mem_limit: 768m
-    ports: ["${HTTP_PORT:-8080}:8080"]
+    # IPv4だけで公開する。IPv6の接続は中継されるため、接続元を区別できず、接続数の制限もかからない
+    ports: ["0.0.0.0:${HTTP_PORT:-8080}:8080"]
     networks: [edge, web]
     depends_on:
       api: { condition: service_healthy }
     tmpfs: ["/tmp:uid=101,gid=101,mode=0700,size=128m"]
     volumes: ["files:/files:ro"]
+    environment:
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
 
   api:
     <<: *hardening
@@ -66,6 +69,7 @@ services:
       TOTP_REQUIRED: ${TOTP_REQUIRED:-true}
       TEST_USERS: ${TEST_USERS:-0}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      PASSWORD_DENY_WORDS: ${PASSWORD_DENY_WORDS:-}
       IP_FAILURE_LIMIT: ${IP_FAILURE_LIMIT:-50}
       REGISTRATION_TOKEN_DAYS: ${REGISTRATION_TOKEN_DAYS:-14}
       MIN_FREE_MB: ${MIN_FREE_MB:-5120}
@@ -114,7 +118,13 @@ services:
 
   clamav:
     <<: *clamav
-    command: ["clamd", "--config-file=/conf/clamd.conf"]
+    # 停止の信号を、下のシェルから起動するclamdにも送る
+    entrypoint: ["/sbin/tini", "-g", "--"]
+    # LibClamAVの警告には、添付ファイルから取り出した文字列が入ることがあるため、出力から除く
+    command:
+      - sh
+      - -c
+      - "clamd --config-file=/conf/clamd.conf 2>&1 | awk '!/LibClamAV/ { print; fflush() }'"
     mem_limit: 4g
     networks: [scan]
     depends_on:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import socket
 from dataclasses import replace
@@ -14,16 +15,16 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from argon2 import PasswordHasher
 from conftest import MEMBER, Browser, World
-from sqlalchemy import text
+from sqlalchemy import select, text
 
-from app import security
+from app import audit, security
 from app.bootstrap import MIGRATIONS
 from app.channels import notify, publish_reads
 from app.config import Settings
 from app.db import Database
 from app.deps import find_session
 from app.hub import RECONNECT, Hub
-from app.models import Base, SyslogState
+from app.models import AuditLog, Base, SyslogState
 from app.syslog import SyslogForwarder, format_message
 
 
@@ -214,13 +215,16 @@ def test_session_lookup_is_the_same_for_events(world: World, admin: Browser) -> 
 
 
 def test_syslog_format() -> None:
-    item = {"at": "2026-12-25T03:00:00+00:00", "attention": True, "detail": {"n": "確認"}}
+    item = {"at": "2026-12-25T03:00:00+00:00", "attention": True, "detail": {"reason": "確認"}}
     raw = format_message(item, "api").decode()
     assert raw.startswith("<108>1 2026-12-25T03:00:00+00:00 api hospital-chat - audit - \ufeff{")
     assert json.loads(raw.split("\ufeff")[1]) == item
 
 
-def test_syslog_resumes_after_disconnection(world: World, admin: Browser) -> None:
+def test_syslog_resumes_after_disconnection(
+    world: World, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.syslog.CONFIRM_SECONDS", 0)
     server = socket.create_server(("127.0.0.1", 0))
     settings: Settings = replace(
         world.ctx.settings,
@@ -249,8 +253,178 @@ def test_syslog_resumes_after_disconnection(world: World, admin: Browser) -> Non
     length, rest = text.split(" ", 1)
     assert rest.encode()[: int(length)].endswith(b"}")
 
-    admin.get("/api/admin/audit")
+    admin.post("/api/admin/audit", json={})
     with pytest.raises(OSError):
         forwarder.forward_batch()
     with world.ctx.db.read() as db:
         assert db.get_one(SyslogState, 1).last_sent_id == count
+
+
+def test_names_in_old_rename_events_are_erased(tmp_path: Path) -> None:
+    db = Database(tmp_path / "chat.sqlite3")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with db.write_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0005")
+        connection.execute(
+            text(
+                "INSERT INTO users (id, login_id, display_name, department, password_hash, status,"
+                " is_admin, must_change_password, totp_last_step, failed_count, created_at)"
+                " VALUES (1, 'u1', 'n', 'd', 'h', 'approved', 0, 0, 0, 0, '2026-12-25')"
+            )
+        )
+        connection.execute(
+            text("INSERT INTO channels (id, created_by, created_at) VALUES (1, 1, '2026')")
+        )
+        for kind, body in [("renamed", "UNIQUE-OLD-CHANNEL-NAME"), ("user", "本文")]:
+            connection.execute(
+                text(
+                    "INSERT INTO messages (channel_id, author_id, kind, body, created_at)"
+                    " VALUES (1, 1, :kind, :body, '2026')"
+                ),
+                {"kind": kind, "body": body},
+            )
+    with db.write_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+        bodies = connection.execute(text("SELECT body FROM messages ORDER BY id")).scalars()
+        assert list(bodies) == ["", "本文"]
+        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+    # 起動後の定期処理で、WALに残る以前の内容も消える
+    assert db.purge_wal()
+    db.close()
+    for path in tmp_path.iterdir():
+        assert b"UNIQUE-OLD-CHANNEL-NAME" not in path.read_bytes()
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.current = 1000.0
+
+    def monotonic(self) -> float:
+        return self.current
+
+
+class Receiver:
+    """1回の接続を受けて、読んだ内容を残すsyslogサーバ。"""
+
+    def __init__(self) -> None:
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        self.received: list[bytes] = []
+        self._thread = Thread(target=self._receive)
+        self._thread.start()
+
+    def _receive(self) -> None:
+        conn, _ = self.server.accept()
+        with conn:
+            while data := conn.recv(65536):
+                self.received.append(data)
+
+    def ids(self) -> list[int]:
+        self._thread.join(5)
+        self.server.close()
+        bodies = b"".join(self.received).decode().split("\ufeff")[1:]
+        return [json.JSONDecoder().raw_decode(body)[0]["id"] for body in bodies]
+
+
+def last_sent(world: World) -> int:
+    with world.ctx.db.read() as db:
+        state = db.get(SyslogState, 1)
+        return state.last_sent_id if state else 0
+
+
+def test_syslog_marks_records_sent_only_after_a_while(
+    world: World, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeTime()
+    monkeypatch.setattr("app.syslog.time", clock)
+    count = len(world.actions())
+    first = Receiver()
+    settings = replace(
+        world.ctx.settings, syslog_host="127.0.0.1", syslog_port=first.port, syslog_protocol="tcp"
+    )
+    forwarder = SyslogForwarder(settings, world.ctx.db)
+    assert forwarder.forward_batch() == count
+    assert last_sent(world) == 0
+    # 同じ接続では、送り直さない
+    assert forwarder.forward_batch() == 0
+    conn = forwarder._socket
+    assert conn is not None
+    assert conn.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+
+    # 送信済みにする前に切れた場合は、最初から送り直す
+    clock.current += 59
+    forwarder.disconnect()
+    assert first.ids() == list(range(1, count + 1))
+    second = Receiver()
+    forwarder = SyslogForwarder(replace(settings, syslog_port=second.port), world.ctx.db)
+    assert forwarder.forward_batch() == count
+    clock.current += 60
+    assert forwarder.forward_batch() == 0
+    assert last_sent(world) == count
+    forwarder.disconnect()
+    assert second.ids() == list(range(1, count + 1))
+
+
+def test_syslog_notices_an_unresponsive_server(world: World) -> None:
+    """keepaliveなどの期限切れはTimeoutErrorになるため、読むものがない場合と区別する。"""
+
+    class Expired(socket.socket):
+        def recv(self, *_: object) -> bytes:
+            raise TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+
+    settings = replace(world.ctx.settings, syslog_host="127.0.0.1", syslog_protocol="tcp")
+    forwarder = SyslogForwarder(settings, world.ctx.db)
+    with Expired() as conn:
+        forwarder._socket = conn
+        with pytest.raises(TimeoutError):
+            forwarder._check_alive()
+
+
+def test_large_records_do_not_stop_udp_forwarding(world: World, admin: Browser) -> None:
+    with world.ctx.db.write() as db:
+        audit.record(
+            db,
+            world.ctx.now(),
+            "user.left_all",
+            actor_id=None,
+            ip=None,
+            channels=list(range(20_000)),
+        )
+        audit.record(db, world.ctx.now(), "logout", actor_id=None, ip=None)
+    count = len(world.actions())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(5)
+        settings = replace(
+            world.ctx.settings,
+            syslog_host="127.0.0.1",
+            syslog_port=server.getsockname()[1],
+            syslog_protocol="udp",
+        )
+        forwarder = SyslogForwarder(settings, world.ctx.db)
+        assert forwarder.forward_batch() == count
+        received = [server.recv(65536).decode() for _ in range(count)]
+        forwarder.disconnect()
+    assert last_sent(world) == count
+    large = json.loads(received[-2].split("\ufeff")[1])
+    assert large["detail"] == {"truncated": True}
+    assert json.loads(received[-1].split("\ufeff")[1])["action"] == "logout"
+
+
+def test_leaving_many_channels_is_recorded_in_parts(
+    world: World, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.routers.admin.LEFT_PER_RECORD", 2)
+    member = world.member(admin, MEMBER)
+    channels = [world.channel(member) for _ in range(5)]
+    admin.post(f"/api/admin/users/{member.user_id}/leave-all")
+    admin.post(f"/api/admin/users/{member.user_id}/leave-all")
+    with world.ctx.db.read() as db:
+        entries = db.scalars(
+            select(AuditLog).where(AuditLog.action == "user.left_all").order_by(AuditLog.id)
+        )
+        parts = [entry.detail["channels"] for entry in entries]
+    assert parts == [channels[:2], channels[2:4], channels[4:], []]

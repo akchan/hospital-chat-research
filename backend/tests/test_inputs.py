@@ -25,6 +25,11 @@ LARGEST = 2**63 - 1
 OUT_OF_RANGE = [0, -1, LARGEST + 1, 2**70]
 # 調べる値以外を埋めるための、正しい本文
 BODIES: dict[type[BaseModel], dict[str, Any]] = {
+    schemas.UserSearchBody: {},
+    schemas.UserFilterBody: {},
+    schemas.UserListBody: {},
+    schemas.AuditFilterBody: {},
+    schemas.AuditListBody: {},
     schemas.ChannelBody: {"member_ids": []},
     schemas.RenameBody: {"name": "x"},
     schemas.InviteBody: {"user_ids": [1]},
@@ -32,6 +37,7 @@ BODIES: dict[type[BaseModel], dict[str, Any]] = {
     schemas.LeaveBody: {},
     schemas.MessageBody: {"body": "x", "client_id": "client-xyz"},
     schemas.ReadBody: {"message_id": 1},
+    schemas.SuspendBody: {},
     schemas.TokenIssueBody: {"count": 1},
     schemas.DecideBody: {"user_ids": [1], "approve": False},
     schemas.ProfileBody: {"display_name": "x", "department": "x"},
@@ -131,7 +137,7 @@ def test_every_integer_input_is_checked(world: World, admin: Browser, value: int
     ],
 )
 def test_unconvertible_dates_are_refused(admin: Browser, path: str, period: dict[str, str]) -> None:
-    assert admin.get(path, params=period).status_code in {400, 422}
+    assert admin.post(path, json=period).status_code in {400, 422}
 
 
 @pytest.mark.parametrize("file_id", ["x", "0" * 31, "0" * 33, "A" * 32, "0" * 32 + "\n", "\ud800"])

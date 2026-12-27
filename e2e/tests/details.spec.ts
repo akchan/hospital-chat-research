@@ -70,18 +70,45 @@ test.describe("一般ユーザ", () => {
     });
     await expect(page.getByRole("button", { name: "写真.png.batを取り消す" })).toBeVisible();
     await send(page, "バッチファイル");
-    await page.getByRole("link", { name: "写真.png.batをダウンロード" }).click();
+    // 警告があるファイルは、リンクではなくボタンにする
+    await expect(page.getByRole("link", { name: "写真.png.batをダウンロード" })).toHaveCount(0);
+    await page.getByRole("button", { name: "写真.png.batをダウンロード" }).click();
     await expect(page.getByRole("dialog")).toContainText("プログラムが動く可能性があります");
     const waiting = page.waitForEvent("download");
     await page.getByRole("button", { name: "ダウンロードする" }).click();
     expect((await waiting).suggestedFilename()).toBe("写真.png.bat");
   });
 
+  test("名前を付けたチャンネルは、印と参加者の氏名で区別できる", async ({ page }) => {
+    const { name } = loadAccount("bob");
+    await createChannel(page, name, [name]);
+    const icon = page.getByRole("img", { name: "名前を付けたチャンネル" });
+    await expect(icon).toBeVisible();
+    await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+    const listed = page.getByRole("link", { name: /名前を付けたチャンネル/ });
+    await expect(listed.filter({ hasText: name })).toHaveCount(1);
+  });
+
+  test("このアプリのAPIを指すURLは、リンクにしない", async ({ page }) => {
+    await createChannel(page, "リンクの確認", []);
+    const api = new URL(`/api/files/${"0".repeat(32)}`, page.url()).href;
+    await send(page, `${api} https://example.com/`);
+    const links = page.getByRole("article").getByRole("link");
+    await expect(links).toHaveCount(1);
+    await expect(links).toHaveAttribute("href", "https://example.com/");
+    await expect(links).toHaveAttribute("dir", "ltr");
+  });
+
   test("一般ユーザは管理画面を開けない", async ({ page }) => {
     await page.goto("/admin/users");
     await expect(page.getByRole("navigation", { name: "チャンネル一覧" })).toBeVisible();
     await expect(page.getByRole("link", { name: "管理" })).toHaveCount(0);
-    expect((await page.request.get("/api/admin/users")).status()).toBe(403);
+    const origin = new URL(test.info().project.use.baseURL ?? "").origin;
+    const list = await page.request.post("/api/admin/users", {
+      data: {},
+      headers: { Origin: origin },
+    });
+    expect(list.status()).toBe(403);
   });
 
   test("相手を選ばずにチャンネルを作り、後から招待できる", async ({ page }) => {
@@ -161,6 +188,14 @@ test.describe("一般ユーザ", () => {
       expect(gap).toBeLessThan(12);
       expect(card.x + card.width).toBeLessThanOrEqual(width);
       expect(time.x).toBeGreaterThanOrEqual(0);
+      // 名前の中央を省略し、拡張子は吹き出しの中に表示する
+      const end = await message
+        .getByTitle(/\.txt$/)
+        .locator("span")
+        .last()
+        .boundingBox();
+      if (!end) throw new Error("拡張子が表示されていません");
+      expect(end.x + end.width).toBeLessThanOrEqual(card.x + card.width);
     }
     await page.screenshot({ path: "screenshots/12-long-name.png" });
   });
@@ -177,6 +212,35 @@ test.describe("一般ユーザ", () => {
     await other.goto("/");
     await expect(link).toBeVisible();
     await expect(link).not.toContainText("新しい招待");
+  });
+
+  test("画面が隠れている間は新着を取得せず、戻ったときに取得する", async ({ page, browser }) => {
+    await createChannel(page, "隠れた画面の確認", [loadAccount("bob").name]);
+    const other = await (await browser.newContext({ storageState: statePath("bob") })).newPage();
+    await other.goto(page.url());
+    // 作成直後の通知による取得が終わるまで待つ
+    await page.waitForTimeout(2000);
+    // テストではタブを隠せないため、ブラウザが返す状態を差し替える
+    const setVisibility = (state: "hidden" | "visible") =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => value,
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, state);
+    let fetched = 0;
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (request.method() === "GET" && pathname.endsWith("/messages")) fetched += 1;
+    });
+    await setVisibility("hidden");
+    await send(other, "隠れている間の投稿");
+    // 通知をまとめる時間（最大0.8秒）より長く待つ
+    await page.waitForTimeout(2000);
+    expect(fetched).toBe(0);
+    await setVisibility("visible");
+    await expect(page.getByRole("article").filter({ hasText: "隠れている間の投稿" })).toBeVisible();
   });
 
   test("スマートフォンの幅でも操作できる", async ({ page }) => {
@@ -344,7 +408,7 @@ test("管理者による認証の復旧と監査ログ", async ({ browser }) => 
     await expect(row).toContainText("職員証を対面で確認");
     await admin.screenshot({ path: "screenshots/07-audit.png" });
     const waiting = admin.waitForEvent("download");
-    await admin.getByRole("link", { name: "CSVで保存" }).click();
+    await admin.getByRole("button", { name: "CSVで保存" }).click();
     expect((await waiting).suggestedFilename()).toBe("audit.csv");
   });
   expect(problems.flat()).toEqual([]);
@@ -363,7 +427,10 @@ test("別のサイトからの操作と、接続元の偽装を受け付けな�
     data: { login_id: "nobody", password: "x" },
     headers: { Origin: base.origin, "X-Real-IP": "203.0.113.9", "X-Forwarded-For": "203.0.113.9" },
   });
-  const audit = await context.request.get("/api/admin/audit?action=login.failed");
+  const audit = await context.request.post("/api/admin/audit", {
+    data: { action: "login.failed" },
+    headers: { Origin: base.origin },
+  });
   expect(await audit.text()).not.toContain("203.0.113.9");
   expect((await plain.request.get("/_files/anything")).status()).toBe(404);
 });

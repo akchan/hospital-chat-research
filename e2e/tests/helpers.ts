@@ -96,6 +96,11 @@ export async function approve(admin: Page, accounts: Account[]) {
     await admin.getByLabel(`${account.name}（${account.loginId}）を選択`).check();
   }
   await admin.getByRole("button", { name: `承認（${accounts.length}件）` }).click();
+  const targets = admin.getByRole("dialog").getByRole("list", { name: "対象者" });
+  for (const account of accounts) {
+    const target = targets.getByRole("listitem").filter({ hasText: account.loginId });
+    await expect(target).toContainText(account.name);
+  }
   await admin.getByRole("button", { name: "承認する" }).click();
   await expect(admin.getByRole("dialog")).toBeHidden();
 }

@@ -60,11 +60,17 @@ def build_context(
         inspector=inspector or SocketInspector(),
         login_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         reauth_throttle=FailureThrottle(settings.account_failure_limit, settings.lock_duration),
+        reauth_daily_throttle=FailureThrottle(30, timedelta(days=1)),
         token_throttle=FailureThrottle(settings.ip_failure_limit, settings.lock_duration),
         password_checks=FailureThrottle(20, settings.lock_duration),
+        password_change_throttle=FailureThrottle(
+            settings.account_failure_limit, settings.lock_duration
+        ),
+        registration_conflicts=FailureThrottle(3, settings.lock_duration),
         previews=RateCounter(settings.bulk_preview_limit, settings.bulk_download_window),
         new_channels=Quota(settings.channels_per_hour, timedelta(hours=1)),
         invitations=Quota(settings.invitations_per_hour, timedelta(hours=1)),
+        channel_changes=Quota(settings.channel_changes_per_minute, timedelta(minutes=1)),
         uploads=UploadGate(settings),
         downloads=RateCounter(settings.bulk_download_limit, settings.bulk_download_window),
         partial_reads=RecentlySeen(timedelta(minutes=5)),

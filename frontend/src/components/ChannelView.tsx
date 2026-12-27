@@ -1,12 +1,20 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, LogOut, Pencil, UserPlus, Users } from "lucide-react";
+import { ArrowLeft, Hash, LogOut, Pencil, UserPlus, Users } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { InviteDialog, LeaveDialog, MembersDialog, RenameDialog } from "./ChannelDialogs";
 import { Composer } from "./Composer";
 import { MessageItem, SystemNote } from "./MessageItem";
 import { Alert, Button, buttonVariants } from "./ui";
-import { api, errorMessage, type Channel, type ChannelSummary, type Message } from "@/lib/api";
+import {
+  api,
+  errorMessage,
+  type Channel,
+  type ChannelSummary,
+  type Message,
+  type Person,
+} from "@/lib/api";
+import { useMe } from "@/lib/session";
 import { cn, formatDay } from "@/lib/utils";
 
 interface Page {
@@ -16,8 +24,18 @@ interface Page {
 
 type DialogName = "invite" | "members" | "rename" | "leave";
 
+/** 名前を付けたチャンネルは、名前だけでは誰とのやり取りか分からないため、氏名を併記する。 */
+function memberNames(members: Person[], me: number | undefined) {
+  const others = members.filter((user) => user.id !== me);
+  if (others.length === 0) return "（参加者は自分だけ）";
+  const names = others.slice(0, 4).map((user) => user.name);
+  const rest = others.length - names.length;
+  return names.join("、") + (rest > 0 ? ` ほか${rest}人` : "");
+}
+
 export function ChannelView({ channelId }: { channelId: number }) {
   const [dialog, setDialog] = useState<DialogName | null>(null);
+  const me = useMe().data?.id;
   const channel = useQuery({
     queryKey: ["channel", channelId],
     queryFn: () => api<Channel>("GET", `/channels/${channelId}`),
@@ -33,6 +51,8 @@ export function ChannelView({ channelId }: { channelId: number }) {
     getNextPageParam: (last) => (last.more ? last.messages.at(-1)?.id : undefined),
     // 開き直したときは必ず取り直す。閲覧の記録にも必要
     gcTime: 0,
+    // 隠れた画面で取得すると、見ていないメッセージが閲覧として記録される
+    refetchOnReconnect: () => document.visibilityState === "visible",
   });
   useClosingNotice(channelId);
 
@@ -70,7 +90,23 @@ export function ChannelView({ channelId }: { channelId: number }) {
         >
           <ArrowLeft />
         </Link>
-        <h2 className="min-w-0 flex-1 truncate font-semibold">{data?.title}</h2>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1">
+            {data?.name && (
+              <Hash
+                role="img"
+                aria-label="名前を付けたチャンネル"
+                className="size-4 shrink-0 text-muted-foreground"
+              />
+            )}
+            <h2 className="min-w-0 truncate font-semibold">{data?.title}</h2>
+          </div>
+          {data?.name && (
+            <p className="truncate text-xs text-muted-foreground">
+              {memberNames(data.members, me)}
+            </p>
+          )}
+        </div>
         {data &&
           actions.map(({ name, label, icon: Icon }) => (
             <Button

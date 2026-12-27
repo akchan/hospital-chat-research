@@ -14,7 +14,7 @@ const REACTIONS: { kind: ReactionKind; emoji: string; label: string }[] = [
   { kind: "tada", emoji: "🎉", label: "お祝い" },
 ];
 
-function systemText({ kind, author, target, body }: Message) {
+function systemText({ kind, author, target }: Message) {
   switch (kind) {
     case "created":
       return `${author.name}さんがチャンネルを作りました`;
@@ -27,22 +27,38 @@ function systemText({ kind, author, target, body }: Message) {
     case "owner":
       return `${target?.name ?? ""}さんがチャンネル管理者になりました`;
     default:
-      return body
-        ? `${author.name}さんがチャンネル名を「${body}」に変更しました`
-        : `${author.name}さんがチャンネル名をなくしました`;
+      return `${author.name}さんがチャンネル名を変更しました`;
+  }
+}
+
+/** このアプリのAPIを指すURLか。リンクにすると、ファイルの警告を表示せずに保存できてしまう。 */
+function pointsToApi(value: string) {
+  try {
+    const url = new URL(value);
+    if (url.host !== location.host) return false;
+    // nginxと同じように、%の表記と連続した「/」を解いてから調べる
+    const path = decodeURIComponent(url.pathname)
+      .replace(/\/{2,}/g, "/")
+      .replace(/[?#]/g, "_");
+    return new URL(path, url.origin).pathname.startsWith("/api/");
+  } catch {
+    // 解釈できないURLは、リンクにしない
+    return true;
   }
 }
 
 /** http(s)のURLだけをリンクにする。それ以外は文字のまま表示する。 */
 function Linkified({ text }: { text: string }) {
   return text.split(/(https?:\/\/[^\s<>"'「」（）、。]+)/g).map((part, index) =>
-    index % 2 === 1 ? (
+    index % 2 === 1 && !pointsToApi(part) ? (
       <a
         key={index}
         href={part}
         target="_blank"
         rel="noopener noreferrer"
-        className="text-primary-hover underline"
+        // 前後の文字の表示の向きに影響されないようにする
+        dir="ltr"
+        className="text-primary-hover underline [unicode-bidi:isolate]"
       >
         {part}
       </a>

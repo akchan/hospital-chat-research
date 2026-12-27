@@ -17,12 +17,26 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from zxcvbn import zxcvbn
 
+from app.logsafe import StartupError
+
 # 紛らわしい 0 O 1 I L U を除く
 TOKEN_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"  # noqa: S105
 TOKEN_LENGTH = 16
 PASSWORD_MIN = 13
 PASSWORD_MAX = 128
 TOTP_PERIOD = 30
+# 業務でよく使う語。日本語のローマ字表記はzxcvbnの辞書にないため、別に調べる
+# fmt: off
+WORK_WORDS = (
+    "hospital", "byouin", "byoin", "clinic", "iryou", "iryo", "medical", "kango", "kangobu",
+    "kangoshi", "nurse", "doctor", "yakuzai", "yakkyoku", "pharmacy", "houshasen", "hoshasen",
+    "radiology", "kensa", "rinsho", "shinryou", "shinryo", "naika", "geka", "jimu", "ikyoku",
+    "byoutou", "daigaku", "kouza", "jouhou", "joho", "sentan", "nihon", "nippon", "password",
+    "welcome", "admin",
+)
+# fmt: on
+# 業務の語を除いた残りの文字がこの数より少なければ、拒否する
+WORK_WORDS_REST = 5
 
 _hasher = PasswordHasher()
 _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
@@ -41,7 +55,9 @@ def verify_password(password_hash: str | None, password: str) -> bool:
     return matched and password_hash is not None
 
 
-def password_problem(password: str, login_id: str, display_name: str = "") -> str | None:
+def password_problem(
+    password: str, login_id: str, display_name: str = "", words: tuple[str, ...] = ()
+) -> str | None:
     """条件を満たさない理由を返す。問題がなければNone。"""
     if len(password) < PASSWORD_MIN:
         return f"パスワードは{PASSWORD_MIN}文字以上にしてください"
@@ -51,10 +67,23 @@ def password_problem(password: str, login_id: str, display_name: str = "") -> st
         return "パスワードには英字と数字の両方を入れてください"
     if login_id.lower() in password.lower():
         return "パスワードに職員番号を含めないでください"
+    if _built_on_words(password, (*WORK_WORDS, *words)):
+        return "施設名や部署名などの語に、数字や記号を足しただけのパスワードは使えません"
     # 長い入力では計算に1秒以上かかることがあるため、先頭だけを調べる
     if zxcvbn(password[:32], user_inputs=[login_id, display_name])["score"] < 3:
         return "推測されやすいパスワードです。別のパスワードにしてください"
     return None
+
+
+def _built_on_words(password: str, words: tuple[str, ...]) -> bool:
+    """語を含み、語と数字と記号を除くと文字がほとんど残らないかを返す。
+
+    語を含まないパスワードは、文字が少なくてもzxcvbnの判定に任せる。
+    """
+    lowered = rest = password.casefold()
+    for word in sorted(filter(None, (w.casefold() for w in words)), key=len, reverse=True):
+        rest = rest.replace(word, " ")
+    return rest != lowered and sum(char.isalpha() for char in rest) < WORK_WORDS_REST
 
 
 def new_temp_password() -> str:
@@ -114,10 +143,10 @@ def load_key(path: Path, *, allow_create: bool) -> bytes:
     if path.exists():
         key = path.read_bytes()
         if len(key) != 32:
-            raise RuntimeError(f"暗号化用の鍵が壊れています: {path}")
+            raise StartupError(f"暗号化用の鍵が壊れています: {path}")
         return key
     if not allow_create:
-        raise RuntimeError(
+        raise StartupError(
             f"暗号化用の鍵がありません: {path}\n"
             "登録済みの二要素認証を復号できないため、起動を中止しました。"
             "保管しておいた鍵を戻してください。戻せない場合は、新しい鍵に交換してください"

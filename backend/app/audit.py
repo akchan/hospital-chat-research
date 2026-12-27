@@ -19,6 +19,7 @@ ATTENTION = {
     "login.locked",
     "login.ip_blocked",
     "reauth.blocked",
+    "password.change_blocked",
     "admin.granted",
     "password.reset",
     "totp.reset",
@@ -28,6 +29,35 @@ ATTENTION = {
     "backup.restored",
     "file.bulk_download",
     "file.virus_found",
+    "sessions.ended",
+}
+
+# 標準出力とsyslogに出すdetailの項目。利用者が入力した文章（本人確認の方法、氏名、所属、
+# 絞り込みの条件）は入れない。ここにない項目は、今後追加するものも出さない
+LOGGABLE = {
+    "admin_removed",
+    "changed_users",
+    "channel",
+    "channels",
+    "count",
+    "files",
+    "first_message",
+    "kind",
+    "last_at",
+    "last_message",
+    "members",
+    "opened_at",
+    "page",
+    "passwords_disabled",
+    "posted",
+    "preview",
+    "reason",
+    "sessions_ended",
+    "signature",
+    "size",
+    "user",
+    "users",
+    "warning",
 }
 
 
@@ -42,6 +72,16 @@ def as_dict(entry: AuditLog) -> dict[str, Any]:
         "attention": entry.attention,
         "detail": entry.detail,
     }
+
+
+def for_log(item: dict[str, Any]) -> dict[str, Any]:
+    """標準出力とsyslogに出す形にする。除いた項目は名前だけを残す。全文はDBにある。"""
+    detail = item.get("detail") or {}
+    kept = {key: value for key, value in detail.items() if key in LOGGABLE}
+    omitted = sorted(detail.keys() - LOGGABLE)
+    if omitted:
+        kept["omitted"] = omitted
+    return {**item, "detail": kept}
 
 
 def record(
@@ -72,7 +112,7 @@ def record(
 def _emit(session: Session) -> None:
     for item in session.info.pop("audit", []):
         level = logging.WARNING if item["attention"] else logging.INFO
-        logger.log(level, json.dumps({"type": "audit", **item}, ensure_ascii=False))
+        logger.log(level, json.dumps({"type": "audit", **for_log(item)}, ensure_ascii=False))
 
 
 @event.listens_for(Session, "after_rollback")

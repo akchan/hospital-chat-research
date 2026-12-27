@@ -5,13 +5,14 @@ import io
 import os
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
 import zipfile
 import zlib
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from threading import Thread
@@ -25,7 +26,15 @@ from sqlalchemy import select
 
 from app import backup, maintenance, storage
 from app.config import Settings
-from app.inspection import MAX_REPLY, WALL_SECONDS, Inspection, inspect_safely
+from app.inspection import (
+    MAX_ENTRY_BYTES,
+    MAX_REPLY,
+    MAX_UNPACKED_BYTES,
+    WALL_SECONDS,
+    Inspection,
+    inspect,
+    inspect_safely,
+)
 from app.inspector import InspectorUnavailableError, SocketInspector
 from app.models import AuditLog, RemovedFile, StoredFile
 from app.routers.files import clean_filename
@@ -65,8 +74,8 @@ def archive(**entries: str) -> bytes:
         ("a.gif", image("GIF"), "image", None),
         ("a.webp", image("WEBP"), "image", None),
         ("a.bmp", image("BMP"), None, None),
-        ("a.svg", SVG, None, None),
-        ("a.html", HTML, None, None),
+        ("a.svg", SVG, None, "executable"),
+        ("a.html", HTML, None, "executable"),
         ("fake.png", HTML, None, None),
         ("fake.png", b"\x89PNG\r\n\x1a\n" + b"x" * 50, None, None),
         ("fake.pdf", b"MZ\x90", None, "executable"),
@@ -81,6 +90,10 @@ def archive(**entries: str) -> bytes:
         ("a.png", image("PNG") + archive(setup__exe="x"), None, "executable"),
         ("a.zip", archive(**{"setup__exe. ": "x"}), None, "executable"),
         ("a.zip", archive(book__xlsm="x"), None, "macro"),
+        ("a.zip", archive(page__html="x"), None, "executable"),
+        ("a.zip", archive(inner__zip="x"), None, "unscannable"),
+        ("a.zip", archive(inner__7z="x"), None, "unscannable"),
+        ("a.docx", archive(**{"word/media/image1__svg": "x"}), None, None),
     ],
 )
 def test_type_is_decided_from_content(
@@ -450,10 +463,12 @@ def test_backup_keeps_record_of_file_removed_while_copying(
     pending = attach(world, alice, channel, 60)
     copy_file = backup._copy_file
 
-    def post_while_copying(directory: Path, name: str, size: int, target: Path) -> None:
+    def post_while_copying(
+        directory: Path, name: str, size: int, digest: str | None, target: Path
+    ) -> None:
         monkeypatch.setattr(backup, "_copy_file", copy_file)
         assert world.post(alice, channel, "", [pending]).status_code == 201
-        copy_file(directory, name, size, target)
+        copy_file(directory, name, size, digest, target)
 
     monkeypatch.setattr(backup, "_copy_file", post_while_copying)
     copy = backup.backup(world.ctx.settings, world.ctx.now()) / backup.DB_NAME
@@ -602,7 +617,7 @@ def test_range_requests_cannot_hide_downloads(
     alice, _, channel = pair
     file = world.upload(alice, channel, b"0123456789").json()["id"]
     before = world.actions().count("file.downloaded")
-    for value in ["bytes=1-", "bytes=2-", "bytes=-3"]:
+    for value in ["bytes=1-", "bytes=2-", "bytes=3-5"]:
         alice.get(f"/api/files/{file}", headers={"Range": value})
     assert world.actions().count("file.downloaded") == before + 1
     for _ in range(2):
@@ -611,6 +626,47 @@ def test_range_requests_cannot_hide_downloads(
     world.clock.advance(minutes=6)
     alice.get(f"/api/files/{file}", headers={"Range": "bytes=1-"})
     assert world.actions().count("file.downloaded") == before + 4
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Range": "bytes=0-"},
+        {"Range": "bytes=00-"},
+        {"Range": "bytes=-10"},
+        {"Range": "bytes=1-,0-"},
+        {"Range": "bytes=1-", "If-Range": '"other"'},
+    ],
+)
+def test_range_from_the_start_is_recorded(
+    world: World, pair: tuple[Browser, Browser, int], headers: dict[str, str]
+) -> None:
+    alice, _, channel = pair
+    file = world.upload(alice, channel, b"0123456789").json()["id"]
+    before = world.actions().count("file.downloaded")
+    for _ in range(3):
+        alice.get(f"/api/files/{file}", headers=headers)
+    assert world.actions().count("file.downloaded") == before + 3
+
+
+def test_range_from_another_address_or_login_is_recorded(
+    world: World, pair: tuple[Browser, Browser, int]
+) -> None:
+    alice, _, channel = pair
+    file = world.upload(alice, channel, b"0123456789").json()["id"]
+    before = world.actions().count("file.downloaded")
+    alice.get(f"/api/files/{file}")
+    # 同じCookieを別の端末で使う
+    stolen = world.browser("10.9.9.9")
+    stolen.cookies.set("session", alice.cookies["session"], path="/api")
+    stolen.get(f"/api/files/{file}", headers={"Range": "bytes=1-"})
+    assert world.actions().count("file.downloaded") == before + 2
+    # 同じ端末でも、ログインし直した場合は別に記録する
+    again = world.browser()
+    world.login(again, "alice")  # betterleaks:allow（テスト用の利用者ID）
+    again.post("/api/auth/totp", json={"code": world.code(alice.secret)})
+    assert again.get(f"/api/files/{file}", headers={"Range": "bytes=1-"}).status_code == 200
+    assert world.actions().count("file.downloaded") == before + 3
 
 
 @pytest.mark.parametrize(
@@ -623,6 +679,10 @@ def test_range_requests_cannot_hide_downloads(
         ("", "file"),
         ("..", "file"),
         ("a" * 300 + ".png", "a" * 196 + ".png"),
+        ("run.bat%E3%80%80.%E3%80%80.", "run.bat"),
+        ("run.bat .%C2%A0. .", "run.bat"),
+        ("%E4%B8%80%E8%A6%A7.pdf" + "%E3%80%80" * 80 + ".html", "一覧.pdf .html"),
+        ("a" * 199 + " " + "." + "b" * 30, "a" * 199),
     ],
 )
 def test_clean_filename(raw: str, expected: str) -> None:
@@ -667,3 +727,412 @@ def test_scanner_reply_has_a_length_limit(tmp_path: Path) -> None:
             ClamdScanner("127.0.0.1", server.getsockname()[1]).scan(path)
         thread.join()
     assert sent < 50_000_000
+
+
+class Stream(io.BytesIO):
+    """位置を戻せない出力先。ZipFileは、大きさをデータの後ろ（データ記述子）に書く。"""
+
+    def seek(self, *_: Any) -> int:
+        raise OSError
+
+    def tell(self) -> int:
+        raise OSError
+
+
+def zipped(
+    method: int = zipfile.ZIP_DEFLATED,
+    *,
+    zip64: bool = False,
+    streamed: bool = False,
+    extra: bytes = b"",
+) -> bytes:
+    buffer = Stream() if streamed else io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as file:
+        entry = zipfile.ZipInfo("memo.txt")
+        entry.compress_type = method
+        entry.extra = extra
+        with file.open(entry, "w", force_zip64=zip64) as body:
+            body.write(b"harmless text " * 20)
+    return buffer.getvalue()
+
+
+def patched(content: bytes, offset: int, value: bytes) -> bytes:
+    """先頭にあるローカルヘッダの一部を書き換える。目録は変えない。"""
+    return content[:offset] + value + content[offset + len(value) :]
+
+
+def stored_with_wrong_size() -> bytes:
+    content = zipped(zipfile.ZIP_STORED)
+    size = struct.pack("<L", 1000)
+    return patched(patched(content, 22, size), content.index(b"PK\x01\x02") + 24, size)
+
+
+def decoy_directory() -> bytes:
+    """末尾の記録に書かれた位置に、本物のエントリ全体を飛ばさせる偽の目録を置く。
+
+    Pythonは先頭に足した分を補正して本物の目録を読むが、ClamAVは偽の目録を読む。
+    """
+    real = zipped()
+    offset = int.from_bytes(real[-6:-2], "little")
+    # 偽のローカルヘッダ（30バイトと名前1文字）と偽の目録（46バイトと名前1文字）
+    size = offset + 47 + len(real) - 31
+    local = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 14, 0, 0, 0, size, size, 1, 0) + b"x"
+    directory = struct.pack(
+        "<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 14, 0, 0, 0, size, size, 1, 0, 0, 0, 0, 0, 0
+    )
+    return local.ljust(offset, b"\0") + directory + b"x" + real
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(zipped(zipfile.ZIP_LZMA), id="lzma"),
+        pytest.param(zipped(zipfile.ZIP_BZIP2), id="bzip2"),
+        pytest.param(zipped(zip64=True), id="zip64"),
+        pytest.param(zipped(extra=struct.pack("<HH", 1, 0)), id="zip64-in-directory"),
+        pytest.param(patched(zipped(), 18, bytes(8)), id="local-size-zero"),
+        pytest.param(patched(zipped(), 8, struct.pack("<H", 14)), id="local-method-lzma"),
+        pytest.param(patched(zipped(), 8, bytes(2)), id="local-method-stored"),
+        pytest.param(patched(zipped(), 6, struct.pack("<H", 0x2000)), id="local-masked"),
+        pytest.param(patched(zipped(), 0, b"XX"), id="local-signature"),
+        pytest.param(stored_with_wrong_size(), id="stored-size"),
+        # 目録の位置がずれ、ClamAVが大きさを調べられない
+        pytest.param(b"prefix" + zipped(streamed=True), id="moved-directory"),
+        pytest.param(decoy_directory(), id="decoy-directory"),
+    ],
+)
+@pytest.mark.parametrize("name", ["a.zip", "a.docx"])
+def test_zip_that_scanner_skips_is_flagged(tmp_path: Path, content: bytes, name: str) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(content)
+    assert inspect(path, name) == Inspection(warning="unscannable")
+
+
+TEXT = b"harmless text " * 20
+DESCRIPTOR = b"PK\x07\x08"
+
+
+def deflate(data: bytes) -> bytes:
+    compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return compressor.compress(data) + compressor.flush()
+
+
+@dataclass
+class Member:
+    """ZIPの1件を1バイト単位で組み立てる。大きさや名前に、実際と違う値を書ける。"""
+
+    name: bytes = b"memo.txt"
+    data: bytes = TEXT
+    method: int = zipfile.ZIP_DEFLATED
+    flags: int = 0
+    body: bytes | None = None  # 圧縮後の中身
+    size: int | None = None  # 書いておく圧縮後の大きさ
+    local_name: bytes | None = None
+    descriptor: str = "<LLL"
+    signature: bytes = DESCRIPTOR
+    extra: bytes = b""  # 目録の拡張領域
+    local_extra: bytes = b""
+
+    def packed(self) -> bytes:
+        if self.body is not None:
+            return self.body
+        return deflate(self.data) if self.method == zipfile.ZIP_DEFLATED else self.data
+
+    def values(self) -> tuple[int, int, int]:
+        size = len(self.packed()) if self.size is None else self.size
+        return zlib.crc32(self.data), size, len(self.data)
+
+    def local(self) -> bytes:
+        streamed = self.flags & 0x8
+        name = self.name if self.local_name is None else self.local_name
+        header = struct.pack(
+            "<4s5H3I2H", b"PK\x03\x04", 20, self.flags, self.method, 0, 0,
+            *((0, 0, 0) if streamed else self.values()), len(name), len(self.local_extra),
+        )  # fmt: skip
+        tail = self.signature + struct.pack(self.descriptor, *self.values()) if streamed else b""
+        return header + name + self.local_extra + self.packed() + tail
+
+    def central(self, offset: int) -> bytes:
+        header = struct.pack(
+            "<4s6H3I5H2I", b"PK\x01\x02", 20, 20, self.flags, self.method, 0, 0,
+            *self.values(), len(self.name), len(self.extra), 0, 0, 0, 0, offset,
+        )  # fmt: skip
+        return header + self.name + self.extra
+
+
+def end_record(count: int, size: int, offset: int) -> bytes:
+    return struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, count, count, size, offset, 0)
+
+
+def assemble(body: bytes, *records: bytes) -> bytes:
+    directory = b"".join(records)
+    return body + directory + end_record(len(records), len(directory), len(body))
+
+
+def built(*members: Member, prefix: bytes = b"") -> bytes:
+    body, records = prefix, []
+    for member in members:
+        records.append(member.central(len(body)))
+        body += member.local()
+    return assemble(body, *records)
+
+
+def listed_twice(second: bytes = b"memo.txt") -> bytes:
+    """目録の2件が、同じローカルヘッダを指す。"""
+    member = Member()
+    return assemble(member.local(), member.central(0), replace(member, name=second).central(0))
+
+
+def overlapping() -> bytes:
+    """1件目の圧縮後の大きさが、2件目にかかる。"""
+    first = Member()
+    first.size = len(first.packed()) + 40
+    return built(first, Member(b"b.txt", b"x" * 100))
+
+
+def unlisted(*, before: bool) -> bytes:
+    """目録にないエントリを、目録にあるエントリの前か後ろに置く。"""
+    hidden, shown = Member(b"hidden.txt", flags=0x8).local(), Member()
+    if before:
+        return assemble(hidden + shown.local(), shown.central(len(hidden)))
+    return assemble(shown.local() + hidden, shown.central(0))
+
+
+def shifted_by_zip64(distance: int = 64) -> bytes:
+    """ZIP64の末尾記録で、Pythonには先頭に足したデータがあると読ませる。
+
+    末尾の記録には目録の本当の位置を書くため、ClamAVは補正前の位置のローカルヘッダを読む。
+    """
+    member = Member(flags=0x8)
+    body = bytes(distance) + member.local()
+    directory = member.central(0)
+    written = len(body) - distance
+    record = struct.pack(
+        "<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, len(directory), written
+    )
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, written + len(directory), 1)
+    end = end_record(1, len(directory), len(body))
+    return body + directory + record + locator + end
+
+
+def inside_stored(*, signature: bytes) -> bytes:
+    """データ記述子のある無圧縮の中身に、偽の記述子と、次に見えるエントリを置く。"""
+    cover = b"nothing here"
+    fake = DESCRIPTOR + struct.pack("<LLL", zlib.crc32(cover), len(cover), len(cover))
+    data = cover + fake + Member(b"hidden.txt", flags=0x8).local()
+    return built(
+        Member(data=data, method=zipfile.ZIP_STORED, flags=0x8, signature=signature),
+    )
+
+
+def marked_at(offset: int, mark: bytes) -> bytes:
+    """名前の欄を使って、ファイルの指定の位置に別の形式の印を置く。ローカルヘッダは30バイト。"""
+    return built(Member(b"a" * (offset - 30) + mark + b".txt", flags=0x8))
+
+
+def with_zip64_end_record(comment: int = 0) -> bytes:
+    """値に矛盾のないZIP64の末尾記録を持つZIP。"""
+    member = Member()
+    body, directory = member.local(), member.central(0)
+    record = struct.pack(
+        "<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, len(directory), len(body)
+    )
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(body) + len(directory), 1)
+    end = end_record(1, len(directory), len(body))[:-2] + struct.pack("<H", comment)
+    return body + directory + record + locator + end + b"c" * comment
+
+
+def nested(content: bytes, depth: int = 1) -> bytes:
+    for _ in range(depth):
+        content = built(Member(b"inner.docx", content))
+    return content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(listed_twice(), id="listed-twice"),
+        pytest.param(listed_twice(b"copy.txt"), id="two-names-one-entry"),
+        pytest.param(overlapping(), id="overlap"),
+        pytest.param(built(Member(size=0x100000)), id="size-beyond-end"),
+        pytest.param(built(Member(size=10)), id="size-short"),
+        pytest.param(built(Member(size=0)), id="size-zero"),
+        pytest.param(built(Member(size=10, flags=0x8)), id="size-short-descriptor"),
+        pytest.param(built(Member(), prefix=b"\x1f\x8b\x08\x00" + bytes(12)), id="gzip-prefix"),
+        pytest.param(built(Member(flags=0x8), prefix=b"%PDF-1.7\n"), id="pdf-prefix"),
+        pytest.param(unlisted(before=True), id="unlisted-before"),
+        pytest.param(unlisted(before=False), id="unlisted-after"),
+        pytest.param(shifted_by_zip64(), id="zip64-end-record"),
+        pytest.param(
+            built(Member(body=deflate(TEXT)[:-1] + b"\x07\xff\xff\xff")), id="broken-deflate"
+        ),
+        pytest.param(built(Member(body=deflate(TEXT) + b"extra")), id="data-after-deflate"),
+        pytest.param(built(Member(body=deflate(TEXT + b"!"))), id="longer-than-declared"),
+        pytest.param(built(Member(local_name=b"run.exe")), id="local-name"),
+        pytest.param(inside_stored(signature=DESCRIPTOR), id="entry-inside-stored"),
+        pytest.param(
+            built(Member(method=zipfile.ZIP_STORED, flags=0x8, signature=b"")),
+            id="stored-descriptor-without-signature",
+        ),
+        pytest.param(nested(listed_twice()), id="nested"),
+        pytest.param(nested(Member().local()), id="nested-without-directory"),
+        pytest.param(nested(zipped(zipfile.ZIP_LZMA)), id="nested-lzma"),
+        pytest.param(nested(zipped(), 4), id="nested-too-deep"),
+        # ClamAVがtarやGPTと判定し、ZIPとして展開しない
+        pytest.param(marked_at(257, b"ustar"), id="tar-mark"),
+        pytest.param(marked_at(512, b"EFI PART"), id="gpt-mark"),
+        pytest.param(nested(marked_at(257, b"ustar")), id="nested-tar-mark"),
+        # 展開ソフトごとに別の目録を読ませることができる
+        pytest.param(with_zip64_end_record(), id="zip64-end-record-consistent"),
+        pytest.param(with_zip64_end_record(0xFFFF), id="zip64-end-record-long-comment"),
+    ],
+)
+def test_zip_hiding_content_from_scanner_is_flagged(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(content)
+    for name in ["a.zip", "a.docx", "a.bin"]:
+        assert inspect(path, name) == Inspection(warning="unscannable")
+
+
+@pytest.mark.parametrize("limit", ["MAX_ENTRY_BYTES", "MAX_UNPACKED_BYTES"])
+def test_zip_beyond_scanner_limits_is_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    path = tmp_path / "file"
+    # ZIPの中のZIPも含めた合計は、内側の約2倍になる
+    inner = built(Member(data=b"x" * 1000))
+    path.write_bytes(nested(inner))
+    assert inspect(path, "a.zip") == Inspection()
+    monkeypatch.setattr(f"app.inspection.{limit}", 999)
+    assert inspect(path, "a.zip") == Inspection(warning="unscannable")
+
+
+def test_every_name_in_zip_is_checked(tmp_path: Path) -> None:
+    """拡張領域の名前を使わない展開ソフトは、run.exeとして保存する。"""
+    name, shown = b"run.exe", b"memo.txt"
+    extra = struct.pack("<2HBL", 0x7075, 5 + len(shown), 1, zlib.crc32(name)) + shown
+    path = tmp_path / "file"
+    path.write_bytes(built(Member(name, extra=extra)))
+    assert inspect(path, "a.zip") == Inspection(warning="executable")
+
+
+def test_name_only_in_local_extra_is_checked(tmp_path: Path) -> None:
+    """bsdtarは、ローカルヘッダの拡張領域にある名前で保存する。"""
+    extra = struct.pack("<2HBL", 0x7075, 12, 1, zlib.crc32(b"memo.txt")) + b"run.exe"
+    path = tmp_path / "file"
+    path.write_bytes(built(Member(local_extra=extra)))
+    assert inspect(path, "a.zip") == Inspection(warning="executable")
+
+
+def legacy_office(content: bytes) -> bytes:
+    """旧形式のOffice文書のように、OLE2の中にZIPを持つファイル。"""
+    return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(504) + content + bytes(1024)
+
+
+THEME = archive(theme__xml="<a:theme/>")
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("a.doc", legacy_office(THEME)),
+        ("a.ppt", legacy_office(THEME)),
+        ("a.zip", built(Member(b"kensa.xls", legacy_office(THEME)))),
+        ("a.pptx", built(Member(b"ppt/embeddings/oleObject1.bin", legacy_office(THEME)))),
+    ],
+    ids=["doc", "ppt", "in-zip", "in-pptx"],
+)
+def test_zip_inside_legacy_office_file_is_not_flagged(
+    tmp_path: Path, name: str, content: bytes
+) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(content)
+    assert inspect(path, name) == Inspection()
+
+
+@pytest.mark.parametrize(
+    ("content", "warning"),
+    [
+        (archive(setup__exe="x"), "executable"),
+        (archive(vbaProject__bin="x"), "macro"),
+        (built(Member(flags=0x1)), "unscannable"),
+    ],
+    ids=["executable", "macro", "encrypted"],
+)
+def test_zip_inside_ole2_is_still_checked_by_name(
+    tmp_path: Path, content: bytes, warning: str
+) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(legacy_office(content))
+    assert inspect(path, "a.doc") == Inspection(warning=warning)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(zipped(), id="deflate"),
+        pytest.param(zipped(zipfile.ZIP_STORED), id="stored"),
+        pytest.param(zipped(streamed=True), id="data-descriptor"),
+        pytest.param(zipped(zipfile.ZIP_STORED, streamed=True), id="stored-data-descriptor"),
+        pytest.param(archive(word__xml="x", media__png="y"), id="several"),
+        pytest.param(nested(zipped(), 3), id="nested"),
+        pytest.param(built(Member(flags=0x8, signature=b"")), id="descriptor-without-signature"),
+        pytest.param(built(Member(flags=0x8, descriptor="<LQQ")), id="descriptor-64bit"),
+        pytest.param(built(Member(data=b""), Member(b"dir/", b"", zipfile.ZIP_STORED)), id="empty"),
+    ],
+)
+@pytest.mark.parametrize("name", ["a.zip", "a.docx"])
+def test_ordinary_zip_is_not_flagged(
+    world: World, pair: tuple[Browser, Browser, int], content: bytes, name: str
+) -> None:
+    alice, _, channel = pair
+    response = world.upload(alice, channel, content, name)
+    assert (response.status_code, response.json()["warning"]) == (201, None)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "appref-ms",
+        "cab",
+        "chm",
+        "diagcab",
+        "htm",
+        "html",
+        "img",
+        "library-ms",
+        "mht",
+        "mhtml",
+        "msc",
+        "msp",
+        "one",
+        "psd1",
+        "psm1",
+        "rdp",
+        "scf",
+        "settingcontent-ms",
+        "shtml",
+        "svg",
+        "svgz",
+        "vhd",
+        "vhdx",
+        "ws",
+        "wsc",
+        "xht",
+        "xhtml",
+    ],
+)
+def test_active_content_is_flagged(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(b"text")
+    assert inspect(path, f"a.{suffix.upper()}") == Inspection(warning="executable")
+
+
+def test_clamav_parses_everything_up_to_the_upload_limit(settings: Settings) -> None:
+    conf = (Path(__file__).parents[2] / "clamav" / "clamd.conf").read_text(encoding="utf-8")
+    values = dict(line.split(None, 1) for line in conf.splitlines() if line[:3] == "Max")
+    for name in ["MaxScriptNormalize", "MaxHTMLNormalize", "MaxHTMLNoTags", "MaxEmbeddedPE"]:
+        assert int(values[name].removesuffix("M")) * 1024 * 1024 >= settings.max_file_bytes
+    # ZIPの判定で使う上限は、ClamAVが検査する上限と同じ
+    assert int(values["MaxFileSize"].removesuffix("M")) * 1024 * 1024 == MAX_ENTRY_BYTES
+    assert int(values["MaxScanSize"].removesuffix("M")) * 1024 * 1024 == MAX_UNPACKED_BYTES

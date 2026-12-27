@@ -191,6 +191,8 @@ class StoredFile(Base):
     message_id: Mapped[int | None] = mapped_column(ForeignKey("messages.id"), index=True)
     name: Mapped[str] = mapped_column(String(255))
     size: Mapped[int]
+    # 内容のSHA-256。バックアップと復元で照合する。この列がなかったころのファイルは値がない
+    sha256: Mapped[str | None] = mapped_column(String(64))
     # 検証に通った画像・音声だけが値を持つ
     preview_type: Mapped[str | None] = mapped_column(String(32))
     # executable / macro / unscannable

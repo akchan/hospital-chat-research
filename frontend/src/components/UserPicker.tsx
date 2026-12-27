@@ -16,11 +16,13 @@ export function UserPicker({
   const query = useDeferredValue(text.trim());
   const users = useInfiniteQuery({
     queryKey: ["users", query, excludeChannel ?? null],
-    queryFn: ({ pageParam }) => {
-      const params = new URLSearchParams({ q: query, page: String(pageParam) });
-      if (excludeChannel !== undefined) params.set("exclude_channel", String(excludeChannel));
-      return api<{ users: Person[]; more: boolean }>("GET", `/users?${params}`);
-    },
+    // 検索の言葉がURLに残らないよう、本文で送る
+    queryFn: ({ pageParam }) =>
+      api<{ users: Person[]; more: boolean }>("POST", "/users", {
+        q: query,
+        page: pageParam,
+        exclude_channel: excludeChannel,
+      }),
     initialPageParam: 1,
     getNextPageParam: (last, _, page) => (last.more ? page + 1 : undefined),
   });
