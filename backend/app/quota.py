@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app import audit
 from app.context import Context
 from app.deps import Auth
-from app.models import RemovedFile, StoredFile
+from app.models import Membership, RemovedFile, StoredFile
 
 
 def make_room(
@@ -48,6 +48,10 @@ def make_room(
                 )
             )
         db.delete(file)
+        # 退出などで本人が見られない投稿の添付は、直接は削除できないため、「要確認」にする
+        no_access = file.message_id is not None and not _can_view(
+            db, auth.user_id, file.channel_id, file.message_id
+        )
         audit.record(
             db,
             ctx.now(),
@@ -57,7 +61,21 @@ def make_room(
             target=f"file:{file.id}",
             channel=file.channel_id,
             posted=posted,
+            attention=no_access,
+            **({"no_access": True} if no_access else {}),
         )
         removed.append(file)
         excess -= file.size
     return removed
+
+
+def _can_view(db: Session, user_id: int, channel_id: int, message_id: int) -> bool:
+    """投稿済みのファイルを、本人が今も見られるか。"""
+    visible_from = db.scalar(
+        select(Membership.visible_from).where(
+            Membership.channel_id == channel_id,
+            Membership.user_id == user_id,
+            Membership.left_at.is_(None),
+        )
+    )
+    return visible_from is not None and message_id >= visible_from

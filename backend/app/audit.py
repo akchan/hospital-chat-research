@@ -46,6 +46,7 @@ LOGGABLE = {
     "last_at",
     "last_message",
     "members",
+    "no_access",
     "opened_at",
     "page",
     "passwords_disabled",
@@ -92,8 +93,10 @@ def record(
     actor_id: int | None,
     ip: str | None,
     target: str | None = None,
+    attention: bool = False,
     **detail: Any,
 ) -> None:
+    """attentionは、操作の種類にかかわらず「要確認」にする場合に指定する。"""
     entry = AuditLog(
         at=now,
         actor_id=actor_id,
@@ -101,7 +104,7 @@ def record(
         target=target,
         ip=ip,
         detail=detail,
-        attention=action in ATTENTION,
+        attention=attention or action in ATTENTION,
     )
     db.add(entry)
     db.flush()

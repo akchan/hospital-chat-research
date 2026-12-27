@@ -289,6 +289,30 @@ def removals(world: World) -> list[tuple[str, dict[str, Any], int | None, bool]]
         ]
 
 
+@pytest.mark.parametrize("reinvited", [False, True], ids=["removed", "reinvited"])
+def test_removal_of_file_owner_cannot_view_needs_attention(
+    world: World, admin: Browser, pair: tuple[Browser, Browser, int], reinvited: bool
+) -> None:
+    """直接は削除できない投稿の添付が、容量の超過で削除される場合は「要確認」にする。"""
+    alice, bob, channel = pair
+    other = world.channel(alice, bob)
+    limit_storage(world, 100)
+    hidden = post_file(world, bob, other, 60)
+    body = {"user_id": bob.user_id}
+    assert alice.post(f"/api/channels/{other}/remove", json=body).status_code == 200
+    if reinvited:
+        body = {"user_ids": [bob.user_id]}
+        assert alice.post(f"/api/channels/{other}/invite", json=body).status_code == 200
+    visible = post_file(world, bob, channel, 60)
+    post_file(world, bob, channel, 60)
+
+    detail = {"channel": other, "posted": True, "no_access": True}
+    assert removals(world) == [
+        (f"file:{hidden}", detail, bob.user_id, True),
+        (f"file:{visible}", {"channel": channel, "posted": True}, bob.user_id, False),
+    ]
+
+
 def test_oldest_posted_files_are_removed(
     world: World,
     admin: Browser,
